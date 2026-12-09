@@ -15,6 +15,7 @@ import { followOutputFor, togglePinnedPromptFor, togglePromptOutlineFor } from '
 import { openGitView } from '../components/Git/open-git';
 import { v4 as uuid } from 'uuid';
 import { useT } from '../i18n';
+import { lockAppNow } from '../utils/app-lock';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -451,7 +452,9 @@ export function useKeyboardShortcuts(
       },
       fontSizeIncrease: () => zoomFocusedPane(-1),
       fontSizeDecrease: () => zoomFocusedPane(1),
-      fontSizeReset: () => zoomFocusedPane(0),
+      // Ctrl+0 also returns the WINDOW to 100 % (#493): a window shrunk by
+      // Ctrl+Shift+wheel had no other way back, and Ctrl+0 is the key people try.
+      fontSizeReset: () => { zoomFocusedPane(0); window.wmux?.system?.resetZoom?.(); },
       openSettings: () => onOpenSettings?.(true),
       openMarkdownPanel: () => { if (activeWorkspaceId && focusedPaneId) addSurface(activeWorkspaceId, focusedPaneId, 'markdown'); },
       // Focus-or-create: the diff panel is a singleton view of the working tree,
@@ -471,6 +474,7 @@ export function useKeyboardShortcuts(
       },
       toggleExplorer: () => onToggleExplorer?.(),
       toggleDictation: () => fire('wmux:dictation-toggle'),
+      lockApp: () => { void lockAppNow(); },
       // commandPalette is opened by App.tsx's own listener; keep a no-op so we
       // still preventDefault on the combo. find/copyMode are short-circuited above.
       commandPalette: () => {},

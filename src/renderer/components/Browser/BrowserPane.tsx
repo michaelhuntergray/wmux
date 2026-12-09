@@ -20,7 +20,7 @@ import {
 } from '../../../shared/browser-history';
 import '../../styles/browser.css';
 
-interface BrowserPaneProps {
+export interface BrowserPaneProps {
   onMoveToWorkspace?: () => void;
   initialUrl?: string;
   surfaceId: string;
@@ -521,6 +521,11 @@ export default function BrowserPane({
           },
           openExternal: (url) => window.wmux?.system?.openExternal?.(url),
           copyText: (text) => { window.wmux?.clipboard?.writeText?.(text)?.catch?.(() => {}); },
+          copyImage: () => {
+            let id: unknown;
+            try { id = wv.getWebContentsId?.(); } catch { return; } // guest already gone
+            if (typeof id === 'number') window.wmux?.browser?.copyImage?.(id)?.catch?.(() => {});
+          },
         });
       }).catch(() => {});
     };

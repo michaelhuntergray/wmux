@@ -1,10 +1,12 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import * as os from 'os';
 import { IPC_CHANNELS, type InsertionResult, type NotificationSoundPickResult, type UpdateTriggerResult,
-  type KeepAwakeMode, type KeepAwakeState, type SessionSaveRequest,
+  type KeepAwakeMode, type KeepAwakeState, type AppLockResult, type AppLockState, type SessionSaveRequest,
   type WorktreeCloseMode, type WorktreeInspectResult, type WorktreeRemoveResult,
-  type AgentViewerBridge, type AgentViewerEvent,
+  type AgentViewerBridge, type AgentViewerEvent, type AgentInventory,
+  type ExplorerConflictAction, type ExplorerListError, type ExplorerTransferProgress, type ExplorerTransferStart,
 } from '../shared/types';
+import { createIdDispatcher } from '../shared/id-dispatcher';
 import type { BrowserHistory } from '../shared/browser-history';
 import type { BrowserMenuAction, BrowserMenuItem } from '../shared/browser-context-menu';
 import type { DictationBridge, DictationCommand, DictationState } from '../shared/dictation';
@@ -52,6 +54,17 @@ const terminalHistory: TerminalHistoryBridge = {
   },
 };
 
+const ptyData = createIdDispatcher<string>((handler) => {
+  const listener = (_event: Electron.IpcRendererEvent, ptyId: string, data: string) => handler(ptyId, data);
+  ipcRenderer.on(IPC_CHANNELS.PTY_DATA, listener);
+  return () => ipcRenderer.removeListener(IPC_CHANNELS.PTY_DATA, listener);
+});
+const ptyExit = createIdDispatcher<number>((handler) => {
+  const listener = (_event: Electron.IpcRendererEvent, ptyId: string, code: number) => handler(ptyId, code);
+  ipcRenderer.on(IPC_CHANNELS.PTY_EXIT, listener);
+  return () => ipcRenderer.removeListener(IPC_CHANNELS.PTY_EXIT, listener);
+});
+
 contextBridge.exposeInMainWorld('wmux', {
   dictation: {
     command: (command: DictationCommand) => ipcRenderer.invoke(IPC_CHANNELS.DICTATION_COMMAND, command),
@@ -76,20 +89,10 @@ contextBridge.exposeInMainWorld('wmux', {
       ipcRenderer.send(IPC_CHANNELS.PTY_KILL, id),
     has: (id: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.PTY_HAS, id),
-    onData: (id: string, callback: (data: string) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, ptyId: string, data: string) => {
-        if (ptyId === id) callback(data);
-      };
-      ipcRenderer.on(IPC_CHANNELS.PTY_DATA, handler);
-      return () => ipcRenderer.removeListener(IPC_CHANNELS.PTY_DATA, handler);
-    },
-    onExit: (id: string, callback: (code: number) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, ptyId: string, code: number) => {
-        if (ptyId === id) callback(code);
-      };
-      ipcRenderer.on(IPC_CHANNELS.PTY_EXIT, handler);
-      return () => ipcRenderer.removeListener(IPC_CHANNELS.PTY_EXIT, handler);
-    },
+    // One channel listener each, dispatching by surface id (#484): with one
+    // listener per terminal, every batch of every pane ran N handlers.
+    onData: (id: string, callback: (data: string) => void) => ptyData.subscribe(id, callback),
+    onExit: (id: string, callback: (code: number) => void) => ptyExit.subscribe(id, callback),
   },
   system: {
     platform: 'win32' as const,
@@ -108,6 +111,7 @@ contextBridge.exposeInMainWorld('wmux', {
     getVersion: () => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_GET_VERSION),
     toggleDevTools: () => ipcRenderer.send('toggle-devtools'),
     zoom: (deltaY: number) => ipcRenderer.send(IPC_CHANNELS.WINDOW_ZOOM, deltaY),
+    resetZoom: () => ipcRenderer.send(IPC_CHANNELS.WINDOW_ZOOM_RESET),
     pickFolder: () => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_PICK_FOLDER),
     // Restart Explorer with its icon cache cleared (issues #137/#226). Main
     // puts up the confirm itself — the dialog names the cost (File Explorer
@@ -190,6 +194,9 @@ contextBridge.exposeInMainWorld('wmux', {
     /** Pop the right-click menu (#439); answers the chosen action or null. See shared/browser-context-menu.ts. */
     showContextMenu: (items: BrowserMenuItem[]): Promise<BrowserMenuAction | null> =>
       ipcRenderer.invoke(IPC_CHANNELS.BROWSER_CONTEXT_MENU, items),
+    /** The menu's Copy image: main copies at the guest's last right-click. See copyGuestImage. */
+    copyImage: (webContentsId: number): Promise<boolean> =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_COPY_IMAGE, webContentsId),
     /**
      * A guest asked to open a link in a new tab (Ctrl+click or middle-click).
      * Every pane hears it; the one hosting `webContentsId` acts on it.
@@ -387,6 +394,22 @@ contextBridge.exposeInMainWorld('wmux', {
       return () => ipcRenderer.removeListener(IPC_CHANNELS.AWAKE_STATE_CHANGED, handler);
     },
   },
+  // The password that opens wmux (#473). Main owns the state (app-lock.ts);
+  // a password travels in the one call that needs it and is never echoed back.
+  appLock: {
+    getState: (): Promise<AppLockState> => ipcRenderer.invoke(IPC_CHANNELS.APP_LOCK_GET_STATE),
+    unlock: (password: string): Promise<AppLockResult> => ipcRenderer.invoke(IPC_CHANNELS.APP_LOCK_UNLOCK, password),
+    lock: (): Promise<AppLockResult> => ipcRenderer.invoke(IPC_CHANNELS.APP_LOCK_LOCK),
+    setPassword: (current: string | null, next: string): Promise<AppLockResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.APP_LOCK_SET_PASSWORD, current, next),
+    removePassword: (current: string): Promise<AppLockResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.APP_LOCK_REMOVE_PASSWORD, current),
+    onStateChange: (callback: (state: AppLockState) => void) => {
+      const handler = (_event: any, state: AppLockState) => callback(state);
+      ipcRenderer.on(IPC_CHANNELS.APP_LOCK_STATE_CHANGED, handler);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.APP_LOCK_STATE_CHANGED, handler);
+    },
+  },
   // Which agent each surface runs. Carries the derived KIND only; the command
   // line it came from never leaves the main process (see index.ts).
   agentIdentity: {
@@ -464,6 +487,14 @@ contextBridge.exposeInMainWorld('wmux', {
     readImage: (documentPath: string | null, src: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.MARKDOWN_READ_IMAGE, documentPath, src),
   },
+  /**
+   * Skills and MCP servers the agents would load (#492), read-only. Takes a
+   * surface, never a folder: main reads the project level for the folder its
+   * explorer gate gives that surface, and the user level always.
+   */
+  agentInventory: {
+    get: (surfaceId?: string | null) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_INVENTORY_GET, surfaceId ?? null) as Promise<AgentInventory>,
+  },
   explorer: {
     // The renderer sends a surfaceId and a RELATIVE path — never an absolute
     // one. Main derives the root itself; a renderer-supplied root would not be
@@ -479,8 +510,10 @@ contextBridge.exposeInMainWorld('wmux', {
       ipcRenderer.invoke(IPC_CHANNELS.EXPLORER_OPEN_IN_APP, surfaceId, relPath),
     // Per-file change counts for the tree's +N/-N column. A surfaceId only —
     // main derives the root and calls the same diff provider the DiffPane uses.
-    diffStats: (surfaceId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.EXPLORER_DIFF_STATS, surfaceId),
+    // `poll` marks the column's own timer: on an ssh workspace such a call
+    // queues behind a person's clicks (exec-gate.ts). Omitted, it is a click.
+    diffStats: (surfaceId: string, poll?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.EXPLORER_DIFF_STATS, surfaceId, poll),
     // The jailed markdown read, which is the one that mints a write grant.
     // `markdown.readFile` below takes an absolute path and mints nothing.
     readMarkdown: (surfaceId: string, relPath: string) =>
@@ -493,6 +526,53 @@ contextBridge.exposeInMainWorld('wmux', {
     // it means. Resolves to the accepted Windows path, or null.
     reportOsc7: (surfaceId: string, data: string): Promise<string | null> =>
       ipcRenderer.invoke(IPC_CHANNELS.EXPLORER_REPORT_OSC7, surfaceId, data),
+    // Copy files dropped on the explorer into one of its folders. `destRelPath` is
+    // RELATIVE to the pane's root ('' = the root itself). The files are real
+    // File objects: only the preload can turn one into a path (webUtils), and a
+    // renderer that could pass its own path strings would have a way to send any
+    // file of this machine anywhere the explorer reaches. Resolves at once with a
+    // job id (or the reason nothing started); the copy itself reports through
+    // `onTransferProgress`.
+    // Dragging an entry OUT of the tree. A surface and a RELATIVE path: main resolves it through the jail (a
+    // Windows or WSL entry, dragged by the OS from where it is) or fetches it from the host first (an ssh
+    // file, dragged from a temp copy once it has been fetched).
+    drag: {
+      start: (surfaceId: string, relPath: string): void =>
+        ipcRenderer.send(IPC_CHANNELS.EXPLORER_DRAG_START, surfaceId, relPath),
+      // The button was let go: a file still being fetched for this drag is no longer waited for.
+      release: (): void => ipcRenderer.send(IPC_CHANNELS.EXPLORER_DRAG_RELEASE),
+    },
+    // "Download to…" for an ssh file: main asks for the folder in the system's own dialog. Resolves with
+    // `{ started: true }`, `{ canceled: true }` (the dialog was closed) or the reason nothing started.
+    download: (surfaceId: string, relPath: string): Promise<{ started: true } | { canceled: true } | ExplorerListError> =>
+      ipcRenderer.invoke(IPC_CHANNELS.EXPLORER_DOWNLOAD, surfaceId, relPath),
+    transfer: {
+      start: (surfaceId: string, destRelPath: string, files: File[]): Promise<ExplorerTransferStart> => {
+        const paths: string[] = [];
+        let unreadable = 0;
+        for (const file of Array.isArray(files) ? files : []) {
+          try {
+            const localPath = webUtils.getPathForFile(file);
+            if (localPath) paths.push(localPath);
+            else unreadable++;
+          } catch {
+            // Not a dropped File: it names no path.
+            unreadable++;
+          }
+        }
+        // An item with no path is one Windows made up for the drop (the contents of an opened zip, an
+        // attachment): it is not a file on disk, so it is counted and reported, never silently left out.
+        return ipcRenderer.invoke(IPC_CHANNELS.EXPLORER_TRANSFER_START, surfaceId, destRelPath, paths, unreadable);
+      },
+      cancel: (jobId: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.EXPLORER_TRANSFER_CANCEL, jobId),
+      resolve: (jobId: string, action: ExplorerConflictAction, applyToAll: boolean): Promise<boolean> =>
+        ipcRenderer.invoke(IPC_CHANNELS.EXPLORER_TRANSFER_RESOLVE, jobId, action, applyToAll),
+      onProgress: (callback: (progress: ExplorerTransferProgress) => void): (() => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, progress: ExplorerTransferProgress) => callback(progress);
+        ipcRenderer.on(IPC_CHANNELS.EXPLORER_TRANSFER_PROGRESS, handler);
+        return () => ipcRenderer.removeListener(IPC_CHANNELS.EXPLORER_TRANSFER_PROGRESS, handler);
+      },
+    },
   },
   code: {
     // Same rule as `explorer` above: a surfaceId and a RELATIVE path, never an
@@ -509,13 +589,31 @@ contextBridge.exposeInMainWorld('wmux', {
       ipcRenderer.invoke(IPC_CHANNELS.CODE_WRITE_FILE, surfaceId, relPath, content, expectedMtimeMs),
   },
   diff: {
-    getFiles: (cwd: string, baseRef?: string) => ipcRenderer.invoke(IPC_CHANNELS.DIFF_GET_FILES, cwd, baseRef),
-    getFileDiff: (cwd: string, file: string, baseRef?: string) => ipcRenderer.invoke(IPC_CHANNELS.DIFF_GET_DIFF, cwd, file, baseRef),
+    // `surfaceId` is the Diff tab's own. When its workspace lives on a remote host
+    // main ignores `cwd` and runs git there against the registered
+    // checkout, and answers `{ error, code }` when it cannot be reached.
+    // `poll` marks the tab's own timer: on an ssh workspace such a call queues
+    // behind a person's clicks (exec-gate.ts). Omitted, it is a click.
+    getFiles: (cwd: string, baseRef?: string, surfaceId?: string, poll?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.DIFF_GET_FILES, cwd, baseRef, surfaceId, poll),
+    getFileDiff: (cwd: string, file: string, baseRef?: string, surfaceId?: string, poll?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.DIFF_GET_DIFF, cwd, file, baseRef, surfaceId, poll),
     onUpdate: (callback: (data: { file?: string }) => void) => {
       const handler = (_event: any, data: any) => callback(data);
       ipcRenderer.on(IPC_CHANNELS.DIFF_UPDATE, handler);
       return () => ipcRenderer.removeListener(IPC_CHANNELS.DIFF_UPDATE, handler);
     },
+  },
+  ssh: {
+    // The window closed `workspaceId`: main forgets its ssh target (and ends that host's worker if no other
+    // workspace uses it). One-way.
+    workspaceClosed: (workspaceId: string): void => ipcRenderer.send(IPC_CHANNELS.SSH_WORKSPACE_CLOSED, workspaceId),
+  },
+  workspace: {
+    // The window shows `workspaceId` now (`folder`: its folder, when that is on a WSL share). Main starts
+    // the persistent worker of its ssh target, or of the folder's WSL distro, if the window is on screen,
+    // and does nothing otherwise (exec-warm.ts). One-way: there is no answer to wait for.
+    warm: (workspaceId: string, folder?: string): void => ipcRenderer.send(IPC_CHANNELS.WORKSPACE_WARM, workspaceId, folder),
   },
   // The project Git view (#362). One read-only request shape, validated in
   // main; the renderer never names a git sub-command or an argument.

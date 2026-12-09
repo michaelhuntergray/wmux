@@ -7,8 +7,14 @@ export type SurfaceId = `surf-${string}`;
 export type WindowId = `win-${string}`;
 
 // Split tree
+//
+// A leaf carries two independent locks (issue #481). `locked` keeps agents and
+// moved tabs out; its name predates the split, so sessions saved before it keep
+// their meaning with no migration. `sizeLocked` keeps the pane's size and place:
+// splitting it, dragging a divider that would resize it and the layout verbs
+// all refuse. See `store/pane-lock.ts`.
 export type SplitNode =
-  | { type: 'leaf'; paneId: PaneId; surfaces: SurfaceRef[]; activeSurfaceIndex: number; locked?: boolean }
+  | { type: 'leaf'; paneId: PaneId; surfaces: SurfaceRef[]; activeSurfaceIndex: number; locked?: boolean; sizeLocked?: boolean }
   | { type: 'branch'; direction: 'horizontal' | 'vertical'; ratio: number; children: [SplitNode, SplitNode] };
 
 /**
@@ -366,6 +372,13 @@ export interface ExplorerListOk {
   entries: ExplorerEntry[];
   /** Directory exceeded MAX_ENTRIES; `entries` is a prefix. */
   truncated: boolean;
+  /**
+   * Served from a remote host over ssh: `root` is a path THERE, not a local
+   * folder. The renderer uses it to hide the actions that act on local paths
+   * (reveal, open in the default app) and to point the Diff tab at the target
+   * instead of pinning `root` as if it were local. Absent for a local listing.
+   */
+  remote?: true;
 }
 
 export type ExplorerErrorCode =
@@ -383,7 +396,10 @@ export type ExplorerErrorCode =
   // ─── Write-side codes ──────────────────────────────────────────────────────
   | 'not_granted'     // never opened into a live pane in this window — see file-grants.ts
   | 'conflict'        // changed on disk since it was read; the save was REFUSED, not merged
-  | 'write_failed';
+  | 'write_failed'
+  // ─── Remote (ssh) explorer ───────────────────────────────────────────
+  | 'no_file'         // dropped items that are not files on disk (the contents of an opened zip, an attachment)
+  | 'ssh-unreachable'; // the workspace's remote host could not be reached over ssh; nothing local is shown instead
 
 /** `error` stays English for main-process callers; `code` is what the renderer
  *  maps to a translation key. Same split as MarkdownReadError (commit 82a779f). */
@@ -396,6 +412,57 @@ export type TerminalFileLinkTarget =
   | { kind: 'markdown'; absPath: string; name: string };
 
 export type TerminalFileLinkResult = TerminalFileLinkTarget | ExplorerListError;
+
+// ─── Explorer: copying files in by drag and drop ────────────────────────────
+
+/** Where a copy job is. `awaiting-conflict` is the only state that waits for the user. */
+export type ExplorerTransferState =
+  | 'scanning'
+  | 'running'
+  | 'awaiting-conflict'
+  | 'done'
+  | 'cancelled'
+  | 'failed';
+
+/** How a name that already exists in the folder is dealt with. Only ever the user's answer. */
+export type ExplorerConflictAction = 'replace' | 'keep-both' | 'skip';
+
+/**
+ * One job's progress, pushed from main on `EXPLORER_TRANSFER_PROGRESS`. It
+ * carries counts and the BASE NAME of the file being copied, never a path: the
+ * renderer already knows where it dropped to.
+ */
+export interface ExplorerTransferProgress {
+  jobId: string;
+  /** Which way the files go: `in` is a drop on the explorer, `out` a file being dragged out of it. */
+  direction?: 'in' | 'out';
+  surfaceId: string;
+  /** The folder dropped on, relative to the explorer root ('' = the root). */
+  destRelPath: string;
+  state: ExplorerTransferState;
+  bytesDone: number;
+  bytesTotal: number;
+  filesDone: number;
+  filesTotal: number;
+  /** Entries the user chose to Skip, plus links and special files, which are never copied. */
+  skipped: number;
+  /** Files that could not be copied; the job carries on past them. */
+  failed: number;
+  /** Base name of the file being copied, or of the name waiting for an answer. */
+  current: string;
+  /** Why the job failed as a whole, or the first reason a file failed. */
+  error?: ExplorerErrorCode;
+  /**
+   * How a file going out ended well: `dragged` when the drag it was fetched for started by itself (the
+   * button was still held), `ready` when the button was let go first and it has to be dragged again, `saved`
+   * when Download to… wrote it to the folder the user chose.
+   */
+  outcome?: 'dragged' | 'ready' | 'saved';
+  /** What a file going out is for: a `drag` it is being fetched for, or a `save` the user asked for. */
+  purpose?: 'drag' | 'save';
+}
+
+export type ExplorerTransferStart = { jobId: string } | ExplorerListError;
 
 /**
  * One changed file, as the explorer's +N/-N column consumes it.
@@ -560,6 +627,10 @@ export interface WorkspaceInfo {
   /** The side panel's back/forward stack (#315), kept beside browserUrl. */
   browserHistory?: BrowserHistory;
   browserWidth?: number;
+  /** Workspace-local visibility; absent in sessions saved before it was persisted. */
+  browserOpen?: boolean;
+  /** Runtime only: a CLI reveal mounts on blank so the old URL cannot delay navigation. */
+  browserPanelStartBlank?: boolean;
   /** The side browser was promoted to a tile; startup must not duplicate it. */
   browserPanelDocked?: boolean;
   explorerOpen?: boolean;
@@ -715,6 +786,7 @@ export interface SavedSession {
     // Both written since 0.4x; declared here as of #145, which was caused by a
     // save path quietly dropping fields the type never mentioned.
     browserWidth?: number;
+    browserOpen?: boolean;
     browserPanelDocked?: boolean;
     // Declared here for the same reason browserWidth is: #145 was a save path
     // quietly dropping fields the type never mentioned.
@@ -813,6 +885,10 @@ export const IPC_CHANNELS = {
   PANE_FOCUS: 'pane:focus',
   PANE_ZOOM: 'pane:zoom',
   WINDOW_ZOOM: 'window:zoom',
+  /** Back to 100 % (#493): Ctrl+0 resets the window along with the focused pane. */
+  WINDOW_ZOOM_RESET: 'window:zoom-reset',
+  /** Skills and MCP servers the agents would load for a surface's folder (#492). See agent-inventory.ts. */
+  AGENT_INVENTORY_GET: 'agent-inventory:get',
   PANE_LIST: 'pane:list',
   // Notification
   NOTIFICATION_FIRE: 'notification:fire',
@@ -851,6 +927,13 @@ export const IPC_CHANNELS = {
   AWAKE_SET_MODE: 'awake:setMode',
   AWAKE_SET_PREVENT_DISPLAY_SLEEP: 'awake:setPreventDisplaySleep',
   AWAKE_STATE_CHANGED: 'awake:stateChanged',
+  // The password that opens wmux (#473). Main owns the state: app-lock.ts.
+  APP_LOCK_GET_STATE: 'appLock:getState',
+  APP_LOCK_UNLOCK: 'appLock:unlock',
+  APP_LOCK_LOCK: 'appLock:lock',
+  APP_LOCK_SET_PASSWORD: 'appLock:setPassword',
+  APP_LOCK_REMOVE_PASSWORD: 'appLock:removePassword',
+  APP_LOCK_STATE_CHANGED: 'appLock:stateChanged',
   // Window
   WINDOW_CREATE: 'window:create',
   WINDOW_CLOSE: 'window:close',
@@ -963,6 +1046,13 @@ export const IPC_CHANNELS = {
    */
   BROWSER_CONTEXT_MENU: 'browser:context-menu',
   /**
+   * The menu's Copy image (renderer → main, invoke): takes the guest's
+   * webContentsId, answers whether it copied. Main copies at the guest's own
+   * last right-click point, and only for a guest hosted by the asking window.
+   * See copyGuestImage in browser-tools.ts.
+   */
+  BROWSER_COPY_IMAGE: 'browser:copy-image',
+  /**
    * main → host window: a browser pane's guest asked to open a link in a new
    * tab (Ctrl+click or middle-click). Carries the guest's webContentsId, so the
    * pane hosting that guest is the one that answers, and the http(s) url.
@@ -1040,6 +1130,29 @@ export const IPC_CHANNELS = {
   // payload: main parses and gates it, so the allow-list sits on the trusted
   // side. Answers the accepted Windows path, or null.
   EXPLORER_REPORT_OSC7: 'explorer:report-osc7',
+  // Copying files dropped on the explorer into the folder it shows. The
+  // renderer names the surface and a RELATIVE destination folder, and the files
+  // as File objects the preload turns into paths; main owns the jail, the root,
+  // the conflict rule and the progress. See main/explorer-transfer.ts.
+  EXPLORER_TRANSFER_START: 'explorer:transfer-start',
+  EXPLORER_TRANSFER_CANCEL: 'explorer:transfer-cancel',
+  EXPLORER_TRANSFER_RESOLVE: 'explorer:transfer-resolve',
+  // Dragging an entry OUT of the tree: one-way, from the window's dragstart. A local or WSL entry is handed
+  // to the OS to drag from its own path; an ssh file is fetched into a private temp copy first (behind the
+  // bar), and the drag that finds the copy ready goes out from it. See main/explorer-drag-out.ts.
+  EXPLORER_DRAG_START: 'explorer:drag-start',
+  // The button that started a drag was let go: a fetch that was waiting to start the drag when it arrived stops waiting.
+  EXPLORER_DRAG_RELEASE: 'explorer:drag-release',
+  // "Download to…" for an ssh file: main asks for the folder in the system's dialog, so the window names only the file.
+  EXPLORER_DOWNLOAD: 'explorer:download',
+  // main -> renderer, throttled, for the window that started the job.
+  EXPLORER_TRANSFER_PROGRESS: 'explorer:transfer-progress',
+  // The window shows this workspace now (a switch to it, or the window coming
+  // back): main starts the persistent worker of its ssh target, or of its WSL distro when its
+  // folder is on a WSL share, so the first click does not pay the start (exec-warm.ts).
+  // One-way: a workspace id, and the folder when it is on a WSL share.
+  WORKSPACE_WARM: 'workspace:warm',
+  SSH_WORKSPACE_CLOSED: 'ssh:workspace-closed',
   // Orchestration (wmux-orchestrator plugin state broadcast)
   ORCHESTRATION_UPDATE: 'orchestration:update',
   ORCHESTRATION_CLEAR: 'orchestration:clear',
@@ -1168,6 +1281,34 @@ export function engineOf(surface: { type: SurfaceType; browserEngine?: BrowserEn
   return surface.browserEngine === 'agent' ? 'agent' : 'web';
 }
 
+/**
+ * The password that opens wmux (issue #473). Owned by main's app-lock.ts; a
+ * renderer only ever holds the last state it was told.
+ */
+export interface AppLockState {
+  /** A password is set, so wmux starts locked and can be locked. */
+  configured: boolean;
+  locked: boolean;
+}
+
+export type AppLockError =
+  | 'wrong_password'
+  /** Too many wrong passwords: `retryAfterMs` says how long to wait. */
+  | 'throttled'
+  | 'too_short'
+  | 'too_long'
+  | 'not_configured'
+  /** The password file could not be written or removed. */
+  | 'failed';
+
+export interface AppLockResult {
+  ok: boolean;
+  error?: AppLockError;
+  /** After a wrong password, or with `throttled`: the wait before the next attempt counts. */
+  retryAfterMs?: number;
+  state: AppLockState;
+}
+
 /** Keep Windows awake (issue #363). Owned and persisted by main's awake-manager.ts. */
 export type KeepAwakeMode = 'smart' | 'always' | 'off';
 
@@ -1176,4 +1317,32 @@ export interface KeepAwakeState {
   isActive: boolean;
   preventDisplaySleep: boolean;
   blockerType: 'prevent-app-suspension' | 'prevent-display-sleep';
+}
+
+// ─── Agent skills and MCP servers, read-only (#492) ─────────────────────────
+// See src/main/agent-inventory.ts. Names, descriptions, scopes and a transport
+// word only: never a command, argument, env var, header or URL.
+export interface InventorySkill {
+  name: string;
+  description: string;
+  /** `claude`: Claude Code's own folders. `agents`: the Agent Skills layout Codex reads. */
+  agent: 'claude' | 'agents';
+  scope: 'user' | 'project';
+}
+
+export interface InventoryMcpServer {
+  name: string;
+  agent: 'claude' | 'codex';
+  /** Claude Code's scopes: user (~/.claude.json), local (its project entry), project (.mcp.json). */
+  scope: 'user' | 'local' | 'project';
+  transport: 'stdio' | 'http' | 'sse' | 'unknown';
+  /** False for a server the agent's own settings turn off. */
+  enabled: boolean;
+}
+
+export interface AgentInventory {
+  /** The workspace folder the project entries were read for, or null for user-level only. */
+  projectRoot: string | null;
+  skills: InventorySkill[];
+  mcpServers: InventoryMcpServer[];
 }

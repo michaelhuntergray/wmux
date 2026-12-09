@@ -29,6 +29,12 @@ import {
 import { verifyRestoredWorktrees } from './git-worktree';
 import { handleBridgeV2 } from './v2-bridge';
 import { handleSetIndicator } from './workspace-indicator-rpc';
+import { handleSetSshTarget, listSshTargets } from './ssh-targets';
+import { closeSshMasters } from './ssh-master';
+import { anyWindowShowsWorkspace, warmWorkspace } from './exec-warm';
+import { pushWorkspaceGit, remoteBranchStatus } from './ssh-branch';
+import { noteAgentEdit } from './exec-snapshot';
+import { shutdownExecWorkers } from './exec-worker';
 import { distributeAgents, PaneLoadInfo } from './agent-manager';
 import {
   resolveSpawnTarget,
@@ -66,6 +72,7 @@ import { noteIconRevision } from './icon-cache';
 import { installGpuWatchdog } from './gpu-watchdog';
 import { getAgentState, currentPromptId, currentPromptView, reportAgentSession, isAnsweringInput, noteHumanInput, onAgentStateBroadcast, onAgentSessionChanged, releaseAgyAtPrompt, listAgentStates, WORKING_TRUST_MS } from './agent-state';
 import { getAwakeManager, bindAwakeToAgentStates } from './awake-manager';
+import { applyLockToWindow, getAppLock, LOCKED_PIPE_MESSAGE, refusedWhileLocked } from './app-lock';
 import {
   pruneDeadClaudeSessions,
   listKnownTranscriptIds,
@@ -82,7 +89,7 @@ import { initUpdateChecker, getLatestUpdate } from './update-checker';
 import { getChangelog } from './changelog';
 import { initAgentIntegration } from './agent-integration';
 import {
-  applyExternalActivity, markSubagentStop, markAllAgentsDone, reportSubagent, endDeclaredSubagents,
+  applyExternalActivity, markSubagentStop, markAllAgentsDone, reportSubagent, endDeclaredSubagents, endBackgroundTasks,
 } from './claude-observer';
 import { handleAgentStateV2, setAnswerWriter, deliverAnswer } from './agent-state-rpc';
 import { applyHookToAgentState, hookEventName, type HookOrigin } from './agent-hook-bridge';
@@ -91,9 +98,11 @@ import { readMarkdownFile } from './markdown-file';
 import { grantFilePath, clearFileGrants } from './file-grants';
 import { directoryFromArgv } from './shell-context-menu';
 import { ensureAppImageCliLink } from './cli-paths';
+import { trackGuestContextMenu } from './browser-tools';
 import { reportExplorerCwd } from './explorer-roots';
 import { ensurePowerShellShim } from './powershell-shim';
 import { installPageZoom } from './webcontents-zoom';
+import { installAppMenu } from './app-menu';
 import { loadSettings } from './settings-store';
 import { translateKeyName } from './pty-keys';
 import { initRemoteConsole, getRemoteConsole, handleRemoteConsoleV2 } from './remote-console';
@@ -299,6 +308,10 @@ function handleBrowserEngineV2(
   respond: (result: any) => void,
   respondError: (code: number, message: string) => void,
 ): void {
+  if (params?.panel !== undefined) {
+    handleBrowserV2(method, params, respond, respondError);
+    return;
+  }
   const task = method === 'browser.set_engine'
     ? handleSetEngine(params, respond, respondError)
     : handleGetEngine(params, respond, respondError);
@@ -333,6 +346,21 @@ function routeSpecialV2(
   // Asks every window, not the bridge's one, and errors on a miss: see workspace-indicator-rpc.ts.
   if (request.method === 'workspace.set_indicator') {
     handleSetIndicator(request.params, BrowserWindow.getAllWindows(), respond, respondError)
+      .catch((err: Error) => respondError(-32000, err.message));
+    return true;
+  }
+  // The remote host a workspace's session lives on. Same shape as the
+  // indicator: every window is asked, a miss is an error. See ssh-targets.ts.
+  if (request.method === 'workspace.set_ssh_target') {
+    // After a target is SET, the sidebar's branch and dirty marker are read from
+    // the remote host once (a failure leaves the sidebar as it was). No poller: the
+    // Git view refreshes them again whenever it refreshes.
+    handleSetSshTarget(request.params, BrowserWindow.getAllWindows(), respond, respondError,
+      async (workspaceId, target) => {
+        // And the worker is started ahead of the first click, if the workspace is on screen.
+        void warmWorkspace(workspaceId, undefined, () => anyWindowShowsWorkspace(BrowserWindow.getAllWindows(), workspaceId));
+        await pushWorkspaceGit(BrowserWindow.getAllWindows(), workspaceId, await remoteBranchStatus(target));
+      })
       .catch((err: Error) => respondError(-32000, err.message));
     return true;
   }
@@ -1087,6 +1115,9 @@ function hardenWebContents(): void {
       // ...and the desktop's tab-level shortcuts get them instead (Ctrl+W closes
       // the browser tab). See webview-guest-keys.ts.
       forwardGuestKeys(contents);
+      // Where the right-click menu was opened, for its Copy image. See
+      // browser-tools.ts.
+      trackGuestContextMenu(contents);
     }
 
     // Enforce safe webview preferences regardless of attributes set in the DOM,
@@ -1231,26 +1262,32 @@ function fixDashboardContentType(): void {
 // SubagentStop (#464). Their line, created by their tool events, ends when the
 // parent's `Agent` call returns (`agentEnded`), and the parent's Stop is the
 // backstop for a line nothing ever announced (`inferred`).
+//
+// Every report carries the hook's fire time (`at`), because the hooks race to
+// the pipe and the async ones can land after the stop they preceded (#483).
 function applyHookLifecycle(params: any): void {
   const sid = params?.surfaceId as SurfaceId | undefined;
   if (!sid) return;
   const agentId = typeof params.agentId === 'string' ? params.agentId : '';
-  const name = typeof params.agentType === 'string' ? params.agentType : undefined;
-  if (params.event === 'SessionEnd') { endDeclaredSubagents(sid); return; }
+  const at = Number.isFinite(params.at) ? Number(params.at) : undefined;
+  if (params.event === 'SessionEnd') { endDeclaredSubagents(sid, at); return; }
   // A fresh Claude Code process: whatever the previous one left recorded here
   // ended with it, or at least is no longer this session's to report.
-  if (params.event === 'SessionStart' && params.freshSession === '1') endDeclaredSubagents(sid);
-  applyBackgroundShells(sid, params);
-  if (typeof params.agentEnded === 'string' && params.agentEnded) reportSubagent(sid, { id: params.agentEnded, done: true });
-  if (!agentId) {
-    if (params.event === 'SubagentStop') markSubagentStop(sid);
-    else if (params.event === 'Stop') markAllAgentsDone(sid);
-    return;
-  }
-  if (params.event === 'SubagentStart') reportSubagent(sid, { id: agentId, name, done: false, inferred: false });
-  else if (params.event === 'SubagentStop') reportSubagent(sid, { id: agentId, name, done: true });
+  if (params.event === 'SessionStart' && params.freshSession === '1') endDeclaredSubagents(sid, at);
+  applyBackgroundShells(sid, params, at);
+  if (typeof params.agentEnded === 'string' && params.agentEnded) reportSubagent(sid, { id: params.agentEnded, done: true, at });
+  if (agentId) applySubagentHook(sid, params, agentId, at);
+  else if (params.event === 'SubagentStop') markSubagentStop(sid);
+  else if (params.event === 'Stop') markAllAgentsDone(sid, at);
+}
+
+/** A hook fired from inside a subagent, or naming one: its declared line (#272). */
+function applySubagentHook(sid: SurfaceId, params: any, agentId: string, at: number | undefined): void {
+  const name = typeof params.agentType === 'string' ? params.agentType : undefined;
+  if (params.event === 'SubagentStart') reportSubagent(sid, { id: agentId, name, done: false, inferred: false, at });
+  else if (params.event === 'SubagentStop') reportSubagent(sid, { id: agentId, name, done: true, at });
   else if (params.event === 'PreToolUse') {
-    reportSubagent(sid, { id: agentId, name, detail: typeof params.tool === 'string' ? params.tool : undefined, toolUse: true, inferred: true });
+    reportSubagent(sid, { id: agentId, name, detail: typeof params.tool === 'string' ? params.tool : undefined, toolUse: true, inferred: true, at });
   }
 }
 
@@ -1269,8 +1306,11 @@ function applyHookLifecycle(params: any): void {
  * UserPromptSubmit; the hook reads those off the subagent's transcript. The
  * parent's Stop never ends one, for the same reason it never ends a #272
  * subagent: the shell outlives the turn by design.
+ *
+ * The same notification announces a background SUBAGENT finishing, with the
+ * agent id as its task id, so an ended id ends that subagent's line too (#483).
  */
-function applyBackgroundShells(sid: SurfaceId, params: any): void {
+function applyBackgroundShells(sid: SurfaceId, params: any, at: number | undefined): void {
   if (typeof params.bgTask === 'string' && params.bgTask) {
     reportSubagent(sid, {
       id: `shell:${params.bgTask}`,
@@ -1278,12 +1318,11 @@ function applyBackgroundShells(sid: SurfaceId, params: any): void {
       detail: typeof params.bgTaskDetail === 'string' ? params.bgTaskDetail : '',
       kind: 'shell',
       done: false,
+      at,
     });
   }
   if (typeof params.bgTasksEnded === 'string' && params.bgTasksEnded) {
-    for (const id of params.bgTasksEnded.split(',').slice(0, 32)) {
-      if (id) reportSubagent(sid, { id: `shell:${id}`, done: true });
-    }
+    endBackgroundTasks(sid, params.bgTasksEnded.split(','), at);
   }
 }
 
@@ -1316,6 +1355,8 @@ function handleSubagentReport(
 
 /** Edit/Write hooks refresh the diff view; delays let the DiffPane mount first. */
 function pushDiffUpdate(file: string): void {
+  // An agent edited a file: an ssh workspace's polls go back to full cadence (exec-snapshot.ts).
+  noteAgentEdit();
   // Stagger updates: 500ms for immediate feedback, 2s to catch slower writes.
   for (const delay of [500, 2000]) {
     setTimeout(() => {
@@ -1605,6 +1646,8 @@ app.whenReady().then(async () => {
   });
 
   hardenWebContents();
+  // Electron's default menu without its zoom items (#493); see app-menu.ts.
+  installAppMenu();
   fixDashboardContentType();
 
   // Find out whether PowerShell will run the .ps1 shim before the renderer asks
@@ -1668,6 +1711,16 @@ app.whenReady().then(async () => {
   // A wedged GPU process freezes every window while every PTY lives on
   // (issue #229); the renderer probes for frames, this restarts the process.
   installGpuWatchdog();
+
+  // The password that opens wmux (#473): every window is told, and a locked
+  // window loses the menu accelerators that could get behind the lock screen.
+  getAppLock().onStateChange((state) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed()) continue;
+      applyLockToWindow(win, state.locked, app.isPackaged);
+      win.webContents.send(IPC_CHANNELS.APP_LOCK_STATE_CHANGED, state);
+    }
+  });
 
   // Keep Windows awake dynamically when coding agents are working
   const awakeManager = getAwakeManager();
@@ -1977,6 +2030,14 @@ app.whenReady().then(async () => {
   });
 
   pipeServer.on('v2', (request, respond, respondError) => {
+    // A locked wmux (#473) answers only what app-lock.ts lists, decided here,
+    // before anything is routed: the CLI is the other way into a terminal.
+    if (refusedWhileLocked(request.method, getAppLock().isLocked())) {
+      respondError(-32000, LOCKED_PIPE_MESSAGE);
+      return;
+    }
+    if (handleAppLockV2(request.method, respond, respondError)) return;
+
     // Browser commands (per-caller isolated routing, #62) and uniform
     // renderer-bridge methods are handled in their own modules.
     if (routeSpecialV2(request, respond, respondError)) return;
@@ -2486,6 +2547,7 @@ app.whenReady().then(async () => {
 
       case 'diff.refresh': {
         // CLI can trigger a full diff refresh
+        noteAgentEdit();
         BrowserWindow.getAllWindows().forEach(w => {
           if (!w.isDestroyed()) w.webContents.send(IPC_CHANNELS.DIFF_UPDATE, { file: request.params?.file || '' });
         });
@@ -2594,7 +2656,31 @@ windowManager.closeGuard = {
   ensureTray: () => appTray.ensure(),
 };
 
+/**
+ * `app.lock` and `app.lock_state` (#473). There is deliberately no `app.unlock`:
+ * a password must never travel in a command line. See app-lock.ts.
+ */
+function handleAppLockV2(
+  method: string,
+  respond: (result: any) => void,
+  respondError: (code: number, message: string) => void,
+): boolean {
+  if (method === 'app.lock_state') {
+    respond(getAppLock().getState());
+    return true;
+  }
+  if (method !== 'app.lock') return false;
+  const result = getAppLock().lock();
+  if (result.ok) respond(result.state);
+  else respondError(-32000, 'No password is set. Set one in Settings > General first.');
+  return true;
+}
+
 app.on('browser-window-created', (_event, win) => {
+  // A window opened while wmux is locked starts behind the lock screen (#473),
+  // and DevTools opened on a locked, packaged window are closed again.
+  applyLockToWindow(win, getAppLock().isLocked(), app.isPackaged);
+  win.webContents.on('devtools-opened', () => applyLockToWindow(win, getAppLock().isLocked(), app.isPackaged));
   win.on('session-end', () => {
     if (sessionEndHandled) return;
     sessionEndHandled = true;
@@ -2659,6 +2745,10 @@ app.on('will-quit', (event) => {
   cdpProxy.stop();
   portScanner.stop();
   sshDetector.stop();
+  // The persistent ssh workers (wsl.exe -> ssh -> sh) must not outlive wmux: kill their trees now.
+  try { shutdownExecWorkers(); } catch { /* quit must go on */ }
+  // And the ssh connection they shared in each distro (`ControlPersist` would keep it five more minutes).
+  try { closeSshMasters(listSshTargets()); } catch { /* quit must go on */ }
 
   // Sessions are ephemeral (agent-browser-session.ts): quit is the moment every
   // one of them stops being legitimate. Not closing them here leaks a Chrome

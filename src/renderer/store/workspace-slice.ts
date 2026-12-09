@@ -3,7 +3,7 @@ import { v4 as uuid } from 'uuid';
 import { WorkspaceId, WorkspaceInfo, SplitNode, SavedLayout } from '../../shared/types';
 import { isPosixPath } from '../../shared/paths';
 import { buildWorkspaceTree, WorkspaceLayout, instantiateLayout, freezeSurfaceCwds, dropEphemeralSurfaces, dropCodeContent, mergeStartupCommands } from './split-utils';
-import { killDroppedSurfaces, killTreeTerminalPtys } from './pty-teardown';
+import { killDroppedSurfaces, killTreeTerminalPtys, notifyWorkspaceClosed } from './pty-teardown';
 // The one module that owns every tab-label rule. It is pure (no React), so the
 // store importing it pulls in nothing but the label helpers.
 import { deriveWorkspaceTitle } from '../components/SplitPane/surface-label';
@@ -22,6 +22,7 @@ type SettingsReach = {
     newWorkspacePanes?: number;
     newWorkspaceLayout?: WorkspaceLayout;
   };
+  browserPrefs?: { openOnStartup?: boolean };
   savedLayouts?: SavedLayout[];
   setSavedLayouts?: (layouts: SavedLayout[]) => void;
 };
@@ -213,6 +214,7 @@ export const createWorkspaceSlice: StateCreator<WorkspaceSlice> = (set, get) => 
       ports: options.ports,
       notificationText: options.notificationText,
       shellState: options.shellState,
+      browserOpen: options.browserOpen ?? (get() as SettingsReach).browserPrefs?.openOnStartup ?? true,
       worktree: options.worktree,
     };
 
@@ -245,7 +247,10 @@ export const createWorkspaceSlice: StateCreator<WorkspaceSlice> = (set, get) => 
     // to discard the entire split tree WITHOUT killing any of its PTYs, orphaning
     // every pane's wrapper shell for the life of the app.
     const closing = get().workspaces.find((w) => w.id === id);
-    if (closing) killTreeTerminalPtys(closing.splitTree);
+    if (closing) {
+      killTreeTerminalPtys(closing.splitTree);
+      notifyWorkspaceClosed(id);
+    }
 
     set((state) => {
       const idx = state.workspaces.findIndex((w) => w.id === id);
@@ -367,6 +372,7 @@ export const createWorkspaceSlice: StateCreator<WorkspaceSlice> = (set, get) => 
       browserUrl: config.browserUrl,
       browserHistory: config.browserHistory,
       browserWidth: config.browserWidth,
+      browserOpen: config.browserOpen ?? (get() as SettingsReach).browserPrefs?.openOnStartup ?? true,
       browserPanelDocked: config.browserPanelDocked,
       explorerOpen: config.explorerOpen,
       explorerDismissed: config.explorerDismissed,

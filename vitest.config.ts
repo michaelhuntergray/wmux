@@ -22,5 +22,8 @@ export default defineConfig({
     include: ['tests/**/*.test.ts'],
     exclude: process.platform === 'win32' ? configDefaults.exclude : [...configDefaults.exclude, ...WIN32_ONLY],
     testTimeout: 15000,
+    // The WSL-folder fast route is opt-in (`wslFastRouteEnabled`, git-view.ts). Its suites test it
+    // switched on; tests/unit/wsl-fast-route-switch.test.ts covers the default.
+    env: { WMUX_WSL_FAST: '1' },
   },
 });

@@ -8,10 +8,13 @@ import {
 } from '../../../shared/types';
 import {
   flattenVisible, forgetTree, nextRefillPaths, pathRoot, pickRootSurface, pruneExpanded, recallTree,
-  rememberTree, responseKey, toAbsolutePath, toggleExpanded, treeCacheKey, usableSticky,
+  rememberTree, responseKey, toAbsolutePath, toRemotePath, toggleExpanded, treeCacheKey, usableSticky,
   type CachedTree, type ExplorerRow, type ExplorerTreeCache, type ExplorerTreeState, type StickyRoot,
 } from './explorer-state';
 import { explorerErrorKey } from './explorer-errors';
+import { canDragOut, carriesFiles, dropTargetFor } from './explorer-transfer-state';
+import { useExplorerTransfers } from './use-explorer-transfers';
+import { ExplorerTransferBar } from './ExplorerTransferBar';
 import { ExplorerTree } from './ExplorerTree';
 import { openInPreviewTab } from './open-preview';
 import { useExplorerDiff } from './use-explorer-diff';
@@ -34,6 +37,9 @@ interface ExplorerPanelProps {
   onMoveSide?: () => void;
   inSidebar?: boolean;
 }
+
+/** How long a drag rests on a closed folder before it opens. */
+const DROP_EXPAND_MS = 700;
 
 /** How often a pane that has not reported a cwd yet is asked about again. */
 const NO_ROOT_RETRY_MS = 3000;
@@ -118,6 +124,12 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
   // produced `/c/Users/x/repo\README.md` — a string no Windows API accepts, so
   // opening, revealing and copying a path all failed silently.
   const [resolvedRoot, setResolvedRoot] = useState<string | null>(null);
+  // The root listing came from a remote host over ssh. Taken from the same
+  // reply as `resolvedRoot`, so no second mechanism has to know which
+  // workspaces have a target: it decides which actions make sense (the shell
+  // ones act on LOCAL paths), how a path is spelled, and whether the Diff tab
+  // pins this root as if it were a local folder.
+  const [rootRemote, setRootRemote] = useState(false);
 
   const absRoot = pathRoot(resolvedRoot, root);
 
@@ -161,6 +173,7 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
   // longer the one on screen.
   const resetRootState = useCallback(() => {
     setResolvedRoot(null);
+    setRootRemote(false);
     setTruncated(false);
     setOpenError(null);
   }, []);
@@ -202,6 +215,7 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
     liveRef.current = {
       tree: { ...liveRef.current.tree, [result.relPath]: result.entries },
       resolvedRoot: relPath === '' ? result.root : liveRef.current.resolvedRoot,
+      remote: relPath === '' ? result.remote === true : liveRef.current.remote,
     };
     // Written under the key THIS call was made for — `treeCacheKey(root,
     // showHidden)` off the caller's own closure, never off a later render.
@@ -209,6 +223,7 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
     if (relPath === '') {
       setTruncated(result.truncated);
       setResolvedRoot(result.root);
+      setRootRemote(result.remote === true);
     }
     setTree(liveRef.current.tree);
   }, []);
@@ -272,6 +287,8 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
   // a Git Bash `/c/...` string that no absolute Windows path will ever prefix.
   const diff = useExplorerDiff(surfaceId, absRoot, true);
 
+  // The drop handling further down reloads the tree when a copy ends; it lives after `rows`.
+  const reloadRef = useRef<() => void>(() => undefined);
   const reloadTree = useCallback(() => {
     cacheRef.current = forgetTree(cacheRef.current, cacheKey);
     requestedRef.current = { key: '', paths: new Set() };
@@ -285,6 +302,8 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
     // beside it is the shape of bug the two-sources rule exists to avoid.
     diff.refresh();
   }, [cacheKey, surfaceId, root, fetchDir, resetRootState, diff]);
+
+  reloadRef.current = reloadTree;
 
   // Re-root whenever the focused pane, its cwd, or the hidden filter changes.
   //
@@ -301,6 +320,7 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
     requestedRef.current = { key: '', paths: new Set() };
     setTree(liveRef.current.tree);
     setResolvedRoot(liveRef.current.resolvedRoot);
+    setRootRemote(liveRef.current.remote === true);
     setError(null);
     setOpenError(null);
     setTruncated(false);
@@ -370,12 +390,98 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
 
   const rows = useMemo(() => flattenVisible(tree, expanded), [tree, expanded]);
 
+  // ─── Dropping files in ──────────────────────────────────────────────────────
+  // Files dragged from outside the window are copied into the folder under the
+  // cursor (a file row means the folder holding it, anywhere else the root).
+  // Main does the copying in the background and reports progress; this only
+  // names the destination, shows where a drop would land, and reloads the tree
+  // when a copy of THIS pane's folder ends.
+  const transfers = useExplorerTransfers(surfaceId, (job) => {
+    // A file leaving the folder changes nothing in it.
+    if (job.surfaceId === surfaceId && job.direction !== 'out') reloadRef.current();
+  });
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const dropEnabled = !!surfaceId && !error;
+  const rowsByRelPath = useMemo(() => new Map(rows.map((row) => [row.relPath, row])), [rows]);
+  const dropDestination = useCallback((e: React.DragEvent): string => {
+    const holder = (e.target as HTMLElement | null)?.closest?.('[data-relpath]');
+    const relPath = holder?.getAttribute('data-relpath');
+    return dropTargetFor(relPath == null ? null : rowsByRelPath.get(relPath) ?? null);
+  }, [rowsByRelPath]);
+
+  const handleDragOver = useCallback((e: React.DragEvent) => {
+    // Tabs and workspaces drag with their own types and no `Files`: not ours.
+    if (!carriesFiles(e.dataTransfer?.types)) return;
+    // Always claimed, so the window never opens a dropped file as a page.
+    e.preventDefault();
+    e.dataTransfer.dropEffect = dropEnabled ? 'copy' : 'none';
+    if (!dropEnabled) return;
+    const destination = dropDestination(e);
+    setDropTarget((current) => (current === destination ? current : destination));
+  }, [dropEnabled, dropDestination]);
+
+  const handleDragLeave = useCallback((e: React.DragEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropTarget(null);
+  }, []);
+
+  const handleDrop = useCallback((e: React.DragEvent) => {
+    if (!carriesFiles(e.dataTransfer?.types)) return;
+    e.preventDefault();
+    setDropTarget(null);
+    if (!dropEnabled) return;
+    transfers.start(dropDestination(e), Array.from(e.dataTransfer.files));
+  }, [dropEnabled, dropDestination, transfers]);
+
+  // ─── Dragging entries out ───────────────────────────────────────────────────
+  // The OS drags files that exist on this machine, so the browser's own drag is cancelled here and main is
+  // asked to start the OS one (it names the file from the surface and the relative path; this sends nothing
+  // else). A Windows or WSL entry is already a file. An ssh file is not: the drag starts its fetch into a
+  // private copy and the bar shows it; if the button is still held when the file arrives the drag begins
+  // there and then, and if it was let go the next drag goes out at once.
+  const dragOut = useMemo(() => (surfaceId && !error ? {
+    canDrag: (row: ExplorerRow) => canDragOut(row, rootRemote),
+    onDragStart: (row: ExplorerRow, e: React.DragEvent) => {
+      e.preventDefault();
+      const drag = window.wmux?.explorer?.drag;
+      if (!drag) {
+        // A preload built before this existed (`npm run dev` does not rebuild main or preload): say so
+        // rather than leave a drag that silently does nothing.
+        console.warn('[explorer] dragging out needs a current preload: run `npm run build:main` and restart');
+        return;
+      }
+      // An ssh file may have to be fetched first: while it is, the drag begins by itself if the button is still
+      // down when the file arrives, so say when it is let go.
+      if (rootRemote) window.addEventListener('mouseup', () => drag.release(), { once: true, capture: true });
+      drag.start(surfaceId, row.relPath);
+    },
+  } : undefined), [surfaceId, error, rootRemote]);
+
+  // "Download to…": main asks for the folder in the system's dialog and copies the file there behind the bar.
+  const downloadTo = useCallback((relPath: string) => {
+    if (!surfaceId) return;
+    void window.wmux?.explorer?.download?.(surfaceId, relPath).then((result: { error?: string; code?: ExplorerErrorCode }) => {
+      if (result && 'error' in result && result.code) setOpenError(result.code);
+    });
+  }, [surfaceId]);
+
+  // Hovering a closed folder opens it, so a drop can go to something below it.
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  useEffect(() => {
+    if (!dropTarget) return undefined;
+    const timer = setTimeout(() => {
+      const row = rowsRef.current.find((candidate) => candidate.relPath === dropTarget);
+      if (row && row.entry.kind === 'dir' && !row.expanded) handleToggleDir(row.relPath);
+    }, DROP_EXPAND_MS);
+    return () => clearTimeout(timer);
+  }, [dropTarget, handleToggleDir]);
+
   // The tree's relPath is POSIX; the backing path the markdown surface saves
   // and reveals with must be a real Windows path — built from `absRoot`, never
   // from the reported cwd.
   const absolutePathOf = useCallback(
-    (relPath: string) => toAbsolutePath(absRoot, relPath),
-    [absRoot],
+    (relPath: string) => (rootRemote ? toRemotePath(absRoot, relPath) : toAbsolutePath(absRoot, relPath)),
+    [absRoot, rootRemote],
   );
 
   const handleActivate = useCallback((row: ExplorerRow, opts: { keep: boolean }) => {
@@ -455,8 +561,10 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
   const viewChanges = useCallback((row: ExplorerRow | null) => {
     if (!activeWorkspaceId || !absRoot) return;
     const file = row && row.entry.kind === 'file' ? row.relPath : null;
-    openDiffView(useStore.getState(), activeWorkspaceId, focusedPaneId, absRoot, file);
-  }, [activeWorkspaceId, focusedPaneId, absRoot]);
+    // A remote root is not a local folder: the tab is opened without pinning it,
+    // and main answers it from the workspace's ssh target.
+    openDiffView(useStore.getState(), activeWorkspaceId, focusedPaneId, absRoot, file, { remote: rootRemote });
+  }, [activeWorkspaceId, focusedPaneId, absRoot, rootRemote]);
 
   const rootLabel = absRoot ? (absRoot.split(/[\\/]/).filter(Boolean).pop() ?? absRoot) : '';
 
@@ -541,7 +649,13 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
           </span>
         </button>
       )}
-      <div className="explorer-panel__body">
+      <div
+        className={`explorer-panel__body${dropTarget === '' ? ' explorer-panel__body--drop' : ''}`}
+        onDragEnter={handleDragOver}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
         {error && (
           <div className="explorer-panel__message">{t(explorerErrorKey(error), error)}</div>
         )}
@@ -560,6 +674,8 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
             touched={diff.touched}
             onViewChanges={viewChanges}
             viewChangesLabel={t('explorer.viewChanges', 'View changes')}
+            dropTarget={dropTarget}
+            dragOut={dragOut}
           />
         )}
         {truncated && (
@@ -578,6 +694,12 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
           </div>
         )}
       </div>
+      <ExplorerTransferBar
+        jobs={transfers.jobs}
+        onCancel={transfers.cancel}
+        onResolve={transfers.resolve}
+        onDismiss={transfers.dismiss}
+      />
       {contextMenu && (
         <div
           ref={contextMenuRef}
@@ -607,21 +729,39 @@ export function ExplorerPanel({ onClose, focusedPaneId, workspaceId, rootSurface
               only selects the item in Explorer, and "open in the default app"
               is the one action that is MORE useful on a file wmux cannot
               render itself. `viewable` means "wmux can show this as text",
-              which was never the right question for either. */}
-          <div
-            className="ctx-menu__item"
-            role="menuitem"
-            onClick={() => { runShellAction('reveal', contextMenu.row.relPath); closeContextMenu(); }}
-          >
-            {t('explorer.reveal', 'Reveal in File Explorer')}
-          </div>
-          <div
-            className="ctx-menu__item"
-            role="menuitem"
-            onClick={() => { runShellAction('openInApp', contextMenu.row.relPath); closeContextMenu(); }}
-          >
-            {t('explorer.openInApp', 'Open in default app')}
-          </div>
+              which was never the right question for either.
+              Neither is offered for a remote host: both act on LOCAL paths.
+              Main refuses them with `remote` regardless; this only stops the
+              UI from offering what cannot work. */}
+          {/* A file of an ssh workspace is not on this machine, so Reveal and Open act on nothing. This is what
+              takes their place: pick a folder, and the file is copied there behind the progress bar. */}
+          {rootRemote && contextMenu.row.entry.kind === 'file' && (
+            <div
+              className="ctx-menu__item"
+              role="menuitem"
+              onClick={() => { downloadTo(contextMenu.row.relPath); closeContextMenu(); }}
+            >
+              {t('explorer.downloadTo', 'Download to…')}
+            </div>
+          )}
+          {!rootRemote && (
+            <div
+              className="ctx-menu__item"
+              role="menuitem"
+              onClick={() => { runShellAction('reveal', contextMenu.row.relPath); closeContextMenu(); }}
+            >
+              {t('explorer.reveal', 'Reveal in File Explorer')}
+            </div>
+          )}
+          {!rootRemote && (
+            <div
+              className="ctx-menu__item"
+              role="menuitem"
+              onClick={() => { runShellAction('openInApp', contextMenu.row.relPath); closeContextMenu(); }}
+            >
+              {t('explorer.openInApp', 'Open in default app')}
+            </div>
+          )}
           {!contextMenu.row.entry.viewable && contextMenu.row.entry.kind === 'file' && (
             <div className="explorer-panel__ctx-hint">
               {t('explorer.notViewable', 'wmux can only open text files')}

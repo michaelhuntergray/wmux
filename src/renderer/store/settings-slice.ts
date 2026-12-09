@@ -1,6 +1,7 @@
 import { StateCreator } from 'zustand';
 import { QuickLaunchProfile, SavedLayout } from '../../shared/types';
 import { DEFAULT_INACTIVE_PANE_DIM_PCT } from '../../shared/inactive-pane-dim';
+import { DEFAULT_FOCUSED_PANE_BORDER_PCT } from '../../shared/focused-pane-border';
 import { INDEX_MODIFIER_CHOICES, IndexModifiers, reconcileIndexModifiers } from '../utils/index-shortcuts';
 import { bindingsEqual } from '../utils/shortcut-binding';
 import type { BellStyle } from '../utils/terminal-bell';
@@ -202,6 +203,8 @@ export type ShortcutAction =
   // ─── file explorer panel ──────────────────────────────────────────────────
   | 'toggleExplorer'
   | 'toggleDictation'
+  // ─── issue #473: the password lock ────────────────────────────────────────
+  | 'lockApp'
   // ─── issue #207: the prompt log and its four consumers ────────────────────
   | 'togglePromptOutline'
   | 'togglePinnedPrompt'
@@ -296,6 +299,10 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutAction, ShortcutBinding> = {
   // Unbound: dictation is opt-in (workspacePrefs.dictationEnabled), so a
   // default combo would be taken from terminal programs for a hidden feature.
   toggleDictation:   { key: '' },
+  // Unbound, for dictation's reason: the lock exists only once a password is
+  // set (#473), so a default combo would be taken from terminal programs for a
+  // feature most people have not turned on. The palette lists it either way.
+  lockApp:           { key: '' },
   // ─── Agent roster ───────────────────────────────────────────────────────────
   // Ctrl+Shift+B and Ctrl+Shift+A were both unbound. Shift-modified like every
   // batch above, so isSafeToIntercept keeps bare Ctrl+A (start-of-line in every
@@ -755,6 +762,22 @@ export interface TerminalPrefs {
    * utils/terminal-right-click.ts.
    */
   rightClick: RightClickMode;
+  /**
+   * Copy a terminal selection to the clipboard when the mouse is released
+   * (#487), as Windows Terminal's `copyOnSelect` and PuTTY do: drag, double-
+   * click (word) and triple-click (line). The selection stays highlighted. In
+   * an app with mouse tracking on, only a Shift selection is copied, the rule
+   * `rightClick` uses. Off by default. See utils/terminal-copy-on-select.ts.
+   */
+  copyOnSelect: boolean;
+  /**
+   * Ctrl+wheel and a touchpad pinch zoom the pane under the pointer, and
+   * Ctrl+Shift+wheel the whole window (#420). Off leaves the wheel to the
+   * terminal and zooms nothing (#493): a pinch on a laptop touchpad arrives as
+   * Ctrl+wheel and zoomed things nobody meant to. The keyboard shortcuts keep
+   * working either way.
+   */
+  wheelZoom: boolean;
   /** User-defined color schemes, addressable by name in per-pane overrides. */
   userColorSchemes: Record<string, UserColorScheme>;
 }
@@ -771,6 +794,8 @@ export const DEFAULT_TERMINAL_PREFS: TerminalPrefs = {
   touchPanGain: 1,
   bellStyle: 'visual',
   rightClick: 'copyPaste',
+  copyOnSelect: false,
+  wheelZoom: true,
   userColorSchemes: {},
 };
 
@@ -814,7 +839,7 @@ export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
 export interface BrowserPrefs {
   searchEngine: 'google' | 'duckduckgo' | 'bing' | 'brave';
   devToolsIcon: 'default' | 'compact' | 'hidden';
-  /** Open the browser panel automatically on startup (issue #22). */
+  /** Initial visibility for a workspace without a saved browser-panel state. */
   openOnStartup: boolean;
   /**
    * Send clicked terminal/markdown links to the system default browser instead
@@ -859,6 +884,14 @@ export interface BrowserPrefs {
    * only the unprompted navigation.
    */
   autoOpenDevServer: boolean;
+  /**
+   * Unmount a browser surface's webview once it has been hidden this many
+   * minutes (another workspace, a background tab), giving its page process
+   * back; it reloads from the remembered URL and history when shown again.
+   * 0 = off, the default: a hibernated surface cannot be driven by
+   * `wmux browser` until it is shown. See utils/browser-hibernation.ts.
+   */
+  hibernateHiddenAfterMinutes: number;
 }
 
 export const DEFAULT_BROWSER_PREFS: BrowserPrefs = {
@@ -868,6 +901,7 @@ export const DEFAULT_BROWSER_PREFS: BrowserPrefs = {
   openLinksExternally: false,
   defaultUrl: '',
   autoOpenDevServer: true,
+  hibernateHiddenAfterMinutes: 0,
 };
 
 // ─── Prompt settings (issue #207) ─────────────────────────────────────────────
@@ -1211,6 +1245,11 @@ export interface AppearancePrefs {
    */
   inactivePaneDim: number;
   /**
+   * 0–100 (%): how much accent is mixed into the focused pane's border (#471).
+   * 0 draws it like an unfocused pane's; clamped on read by `focusedPaneBorderPct`.
+   */
+  focusedPaneBorder: number;
+  /**
    * Sidebar presentation mode. 'classic' is the stock list; 'trace' is the
    * opt-in live view that renders each Claude session as a tap on a copper bus,
    * with motion driven by real hook traffic.
@@ -1289,6 +1328,7 @@ export const DEFAULT_APPEARANCE_PREFS: AppearancePrefs = {
   windowTransparency: false,
   windowMaterial: 'clear',
   inactivePaneDim: DEFAULT_INACTIVE_PANE_DIM_PCT,
+  focusedPaneBorder: DEFAULT_FOCUSED_PANE_BORDER_PCT,
   uiMode: 'trace',
   uiModeDefaultRev: UI_MODE_DEFAULT_REV,
   hubEnabled: true,

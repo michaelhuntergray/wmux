@@ -12,6 +12,7 @@ exports.openUrlArg = openUrlArg;
 exports.subcommandError = subcommandError;
 exports.formatRemoteStatus = formatRemoteStatus;
 exports.parseFlagArgs = parseFlagArgs;
+exports.sshTargetParams = sshTargetParams;
 exports.layoutAgentsParams = layoutAgentsParams;
 exports.resolveMarkdownFilePath = resolveMarkdownFilePath;
 exports.sendKeyParams = sendKeyParams;
@@ -26,16 +27,20 @@ exports.parseEventRows = parseEventRows;
 exports.describeWerConfig = describeWerConfig;
 exports.correlateShutdown = correlateShutdown;
 exports.formatCrashReport = formatCrashReport;
+exports.perfOptions = perfOptions;
+exports.lockMethod = lockMethod;
 const net_1 = __importDefault(require("net"));
 const fs_1 = __importDefault(require("fs"));
 const os_1 = __importDefault(require("os"));
 const path_1 = __importDefault(require("path"));
 const child_process_1 = require("child_process");
 const stream_1 = require("stream");
+const bridge_unix_1 = require("./bridge-unix");
 const wsl_network_1 = require("./wsl-network");
 const transport_deadline_1 = require("./transport-deadline");
 const opencode_tui_install_1 = require("./opencode-tui-install");
 const transport_retry_1 = require("./transport-retry");
+const hook_audit_1 = require("./hook-audit");
 /** The two signals wsl-network.ts uses to decide we are inside a WSL distro. */
 function readWslEnvironment() {
     let osRelease = null;
@@ -487,23 +492,58 @@ const BROWSER_CMDS = {
         return { method: 'browser.set_engine', params: { engine: value }, timeoutMs: browserDeadline(0) };
     },
 };
+/** The `--surface` value of a `wmux browser` argv, checked; undefined when the flag is not given. */
+function browserSurfaceFlag(args) {
+    // Once a prefixed text command reaches its payload, even `--surface` is data.
+    // Scan only the selector/verb/ref portion; leave legacy non-panel syntax alone.
+    const literalPanel = args[1] === '--panel' && ['type', 'fill', 'eval'].includes(args[2]);
+    const selectorEnd = args[2] === 'eval' ? 3 : 4;
+    const selectorArgs = literalPanel ? args.slice(0, selectorEnd) : args;
+    const surface = getFlag(selectorArgs, '--surface');
+    if (selectorArgs.includes('--surface') && (!surface?.trim() || surface.startsWith('-'))) {
+        throw new Error('--surface requires a surface ID');
+    }
+    if (selectorArgs.indexOf('--surface') !== selectorArgs.lastIndexOf('--surface'))
+        throw new Error('Specify --surface only once');
+    return surface;
+}
+/** `browser open --panel` takes exactly one http(s) URL. */
+function assertPanelOpenUrl(params, url) {
+    const ok = params.length === 1 && URL.canParse(url) && ['http:', 'https:'].includes(new URL(url).protocol);
+    if (!ok)
+        throw new Error('browser open --panel requires an http(s) URL');
+}
 /**
  * Resolve `wmux browser <verb> …` to the request it issues. Null for an unknown
  * verb. Pure, so the deadlines and the caller wiring are testable without a
  * running app.
  *
- * `caller` is the *terminal* surface the command is issued on behalf of, not a
- * browser surface: the main process maps it to that pane's own browser, which is
- * what keeps concurrent agents isolated (issue #62). Passing it explicitly does
- * not change that routing — it only supplies from a flag what a shell inside a
- * pane supplies from $WMUX_SURFACE_ID.
+ * `caller` normally comes from $WMUX_SURFACE_ID; --surface overrides it. Panel
+ * requests keep the ambient caller so main can locate its workspace.
  */
 function browserRequest(args, caller) {
-    const build = BROWSER_CMDS[args[1]];
-    if (!build)
+    const surface = browserSurfaceFlag(args);
+    const rest = surface ? stripFlag(args, '--surface') : args;
+    // Prefix form always selects the panel. Keep `--panel` literal in free-form
+    // text and JavaScript after the verb, as it was before this selector existed.
+    const prefix = rest[1] === '--panel';
+    const verb = rest[prefix ? 2 : 1];
+    if (!Object.hasOwn(BROWSER_CMDS, verb))
         return null;
-    const req = build(args);
-    return caller ? { ...req, params: { ...req.params, caller } } : req;
+    const build = BROWSER_CMDS[verb];
+    const payload = rest.slice(prefix ? 3 : 2);
+    const suffix = !['type', 'fill', 'eval'].includes(verb) && payload.includes('--panel');
+    const panel = prefix || suffix;
+    if (panel && surface)
+        throw new Error('--panel cannot be combined with --surface');
+    const params = suffix ? payload.filter((arg) => arg !== '--panel') : payload;
+    if (suffix && (prefix || params.length !== payload.length - 1))
+        throw new Error('Specify --panel only once');
+    const req = build([rest[0], verb, ...params]);
+    if (panel && verb === 'open')
+        assertPanelOpenUrl(params, req.params.url);
+    const target = surface || caller;
+    return { ...req, params: { ...req.params, ...(target ? { caller: target } : {}), ...(panel ? { panel: true } : {}) } };
 }
 /** How long `wmux open` waits for the renderer to accept the URL. */
 exports.OPEN_URL_TIMEOUT_MS = 10_000;
@@ -594,14 +634,17 @@ async function cmdRemote(args) {
     console.log(formatRemoteStatus(result));
 }
 async function cmdBrowser(args) {
-    // --surface says which pane's browser to drive, mirroring send / read-screen /
-    // agent-activity. Strip it before the verb reads its positional args, or
-    // `browser type e5 --surface surf-x hi` would type the flag into the page.
-    const caller = getFlag(args, '--surface') || process.env.WMUX_SURFACE_ID;
-    const rest = stripFlag(args, '--surface');
-    const req = browserRequest(rest, caller);
-    if (!req)
-        failSubcommand('browser', rest[1]);
+    let req;
+    try {
+        req = browserRequest(args, process.env.WMUX_SURFACE_ID);
+    }
+    catch (err) {
+        return fail('browser', exports.COMMAND_SPECS.browser, err.message);
+    }
+    if (!req) {
+        const rest = stripFlag(args, '--surface');
+        failSubcommand('browser', rest[1] === '--panel' ? rest[2] : rest[1]);
+    }
     print(await sendV2(req.method, req.params, req.timeoutMs));
 }
 function parseFlagArgs(tokens, flags) {
@@ -806,6 +849,51 @@ const LAYOUT_AGENTS_STRING_PARAMS = [
     ['--anchor-pane', 'anchorPaneId'],
     ['--workspace', 'workspaceId'],
 ];
+/**
+ * `wmux set-ssh-target` flags -> `workspace.set_ssh_target` params, or the
+ * message to print. The argv travels as a JSON array so no ssh option has to be
+ * re-split anywhere; main validates it again (`parseSshTarget`), as other
+ * clients reach the pipe without this parser.
+ */
+function sshTargetParams(args) {
+    let values;
+    try {
+        ({ values } = parseFlagArgs(args, { value: ['--workspace', '--argv-json', '--path', '--wsl-distro'] }));
+    }
+    catch (err) {
+        return { error: err.message };
+    }
+    const raw = values['--argv-json'];
+    if (raw === undefined)
+        return { error: 'set-ssh-target requires --argv-json <json-array> (use clear-ssh-target to remove it)' };
+    let argv;
+    try {
+        argv = JSON.parse(raw);
+    }
+    catch {
+        return { error: '--argv-json must be a JSON array of strings' };
+    }
+    if (!Array.isArray(argv) || argv.length === 0 || !argv.every((a) => typeof a === 'string')) {
+        return { error: '--argv-json must be a non-empty JSON array of strings' };
+    }
+    const path = values['--path'];
+    if (!path?.trim())
+        return { error: 'set-ssh-target requires --path <absolute path on the remote host>' };
+    const workspaceId = values['--workspace'];
+    // An explicit empty value is a mistake, not "absent": say so rather than run on the host.
+    const wslDistro = values['--wsl-distro'];
+    if (wslDistro !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(wslDistro)) {
+        return { error: '--wsl-distro must be 1-64 characters: letters, digits, "." "_" "-", not starting with "-"' };
+    }
+    return {
+        params: {
+            argv,
+            path,
+            ...(workspaceId ? { workspaceId } : {}),
+            ...(wslDistro !== undefined ? { wslDistro } : {}),
+        },
+    };
+}
 function layoutAgentsParams(args, callerSurfaceId) {
     // Scanned, not paired (#247) — see parseFlagArgs. A pairwise walk reads a
     // flag that lost its value as the value of the flag before it, and silently
@@ -1117,23 +1205,32 @@ async function cmdBridge(args) {
     // interfaces instead and 0.0.0.0 is the LAN, so the mode is read at runtime
     // rather than assumed; see wsl-network.ts for the full reasoning. The pipe
     // token authenticates every request end to end either way.
+    //
+    // --unix <path> is the same bridge without an address: it listens on a Unix
+    // socket, so none of the above applies and the networking mode is not read at
+    // all (see bridge-unix.ts for the rules and why this is not the cross-boundary
+    // socket docs/DEVCONTAINER.md rules out).
+    const unixSocket = args.includes('--unix') ? await prepareUnixSocket(args) : null;
     const wslMode = args.includes('--wsl');
-    const wslEnv = readWslEnvironment();
-    const inWsl2 = (0, wsl_network_1.isWsl2)(wslEnv);
-    const decision = (0, wsl_network_1.chooseBridgeHost)({
-        explicitHost: getFlag(args, '--host'),
-        wslMode,
-        inWsl2,
-        mode: inWsl2 ? (0, wsl_network_1.parseNetworkingMode)(readWslNetworkingMode()) : 'unknown',
-        port,
-    });
-    if (decision.host === null) {
-        console.error(`wmux bridge: ${decision.error}`);
-        process.exit(1);
+    let host = '';
+    if (unixSocket === null) {
+        const wslEnv = readWslEnvironment();
+        const inWsl2 = (0, wsl_network_1.isWsl2)(wslEnv);
+        const decision = (0, wsl_network_1.chooseBridgeHost)({
+            explicitHost: getFlag(args, '--host'),
+            wslMode,
+            inWsl2,
+            mode: inWsl2 ? (0, wsl_network_1.parseNetworkingMode)(readWslNetworkingMode()) : 'unknown',
+            port,
+        });
+        if (decision.host === null) {
+            console.error(`wmux bridge: ${decision.error}`);
+            process.exit(1);
+        }
+        host = decision.host;
+        for (const line of decision.notices)
+            console.warn(line);
     }
-    const host = decision.host;
-    for (const line of decision.notices)
-        console.warn(line);
     // ── Warm relay pool ─────────────────────────────────────────────────────────
     // Spawn-per-connection made every request pay the relay's whole startup: a fresh
     // npiperelay.exe launched over WSL interop (AV/EDR scans the binary on each exec
@@ -1254,21 +1351,47 @@ async function cmdBridge(args) {
     server.on('error', (err) => { console.error(`bridge error: ${err.message}`); process.exit(1); });
     // Warm relays hold a live pipe connection (and an npiperelay.exe) for as long as
     // the bridge runs, so retire them on the way out rather than orphaning them.
+    // The socket file is removed on the way out, but only while it is still ours:
+    // a bridge started later on the same path has replaced it, and deleting that
+    // one would cut off its clients.
+    let socketInode = null;
+    const removeOwnSocket = () => {
+        if (unixSocket === null || socketInode === null)
+            return;
+        try {
+            if (fs_1.default.lstatSync(unixSocket).ino === socketInode)
+                fs_1.default.unlinkSync(unixSocket);
+        }
+        catch { /* already gone */ }
+        socketInode = null;
+    };
     const shutdown = () => {
         if (refillTimer)
             clearTimeout(refillTimer);
         warm.splice(0).forEach((e) => { e.claim(); e.stream.destroy(); });
+        removeOwnSocket();
         process.exit(0);
     };
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
-    server.listen(port, host, () => {
-        console.log(`wmux bridge listening on ${host}:${port} ↔ ${PIPE_PATH}`);
+    process.once('exit', removeOwnSocket);
+    const onListening = () => {
+        if (unixSocket !== null) {
+            console.log(`wmux bridge listening on unix:${unixSocket} ↔ ${PIPE_PATH}`);
+        }
+        else {
+            console.log(`wmux bridge listening on ${host}:${port} ↔ ${PIPE_PATH}`);
+        }
         if (warmSize > 0) {
             fillWarm();
             console.log(`Keeping ${warmSize} npiperelay relay(s) warm (WMUX_BRIDGE_WARM=0 to disable).`);
         }
-        if (wslMode) {
+        if (unixSocket !== null) {
+            console.log('From a container on this host: bind-mount the socket\'s directory into it, then set');
+            console.log(`  WMUX_PIPE=<path of ${path_1.default.basename(unixSocket)} inside the container>`);
+            console.log("  WMUX_PIPE_TOKEN=<run 'wmux token' here>");
+        }
+        else if (wslMode) {
             console.log('WSL2 mode. From a container on this host:');
             console.log(`  WMUX_REMOTE=host.docker.internal:${port}`);
             console.log("  WMUX_REMOTE_TOKEN=<run 'wmux token' here>");
@@ -1279,6 +1402,101 @@ async function cmdBridge(args) {
             console.log(`  wmux --remote 127.0.0.1:${port} --token <run 'wmux token' here> list-workspaces`);
         }
         console.log('Ctrl+C to stop.');
+    };
+    if (unixSocket === null) {
+        server.listen(port, host, onListening);
+    }
+    else {
+        // umask 077 for the bind, so the socket is 0600 from the moment it exists
+        // rather than after a chmod that another user could race. Restored as soon as
+        // the bind is done; the explicit chmod below is the belt to this brace.
+        const previousUmask = process.umask(0o177);
+        server.once('error', () => { process.umask(previousUmask); });
+        server.listen(unixSocket, () => {
+            process.umask(previousUmask);
+            try {
+                fs_1.default.chmodSync(unixSocket, 0o600);
+                socketInode = fs_1.default.lstatSync(unixSocket).ino;
+            }
+            catch (err) {
+                console.error(`bridge error: could not secure ${unixSocket}: ${err.message}`);
+                process.exit(1);
+            }
+            onListening();
+        });
+    }
+}
+/**
+ * Everything `--unix` needs settled before the bridge listens: the flag rules,
+ * the directory rules, and what to do about a file already at the path. Returns
+ * the socket path, or exits 1 with the reason. The rules themselves are pure and
+ * live in bridge-unix.ts; this is only the I/O that feeds them.
+ */
+async function prepareUnixSocket(args) {
+    const fail = (reason) => {
+        console.error(`wmux bridge: ${reason}`);
+        process.exit(1);
+    };
+    const unixPath = getFlag(args, '--unix');
+    const refusal = (0, bridge_unix_1.checkUnixBridgeRequest)({
+        unixPath,
+        host: getFlag(args, '--host'),
+        wsl: args.includes('--wsl'),
+        portGiven: args.includes('--port'),
+        platform: process.platform,
+        upstreamPath: PIPE_PATH,
+    });
+    if (refusal !== null)
+        return fail(refusal);
+    const socketPath = unixPath;
+    const dir = path_1.default.dirname(socketPath);
+    let dirFacts = { exists: false, isDirectory: false, mode: 0 };
+    try {
+        const st = fs_1.default.statSync(dir);
+        dirFacts = { exists: true, isDirectory: st.isDirectory(), mode: st.mode };
+    }
+    catch { /* reported by checkSocketDir */ }
+    const dirRefusal = (0, bridge_unix_1.checkSocketDir)(dir, dirFacts);
+    if (dirRefusal !== null)
+        return fail(dirRefusal);
+    let state = { kind: 'absent' };
+    try {
+        const st = fs_1.default.lstatSync(socketPath);
+        state = st.isSocket()
+            ? { kind: 'socket', ...(await probeSocket(socketPath)) }
+            : { kind: 'not-a-socket' };
+    }
+    catch (err) {
+        if (err.code !== 'ENOENT')
+            return fail(`cannot inspect ${socketPath}: ${err.message}`);
+    }
+    const decision = (0, bridge_unix_1.decideSocketPath)(socketPath, state);
+    if (decision.action === 'refuse')
+        return fail(decision.error);
+    if (decision.action === 'unlink-then-listen') {
+        // A socket nobody listens on is what a bridge killed with SIGKILL, or a WSL
+        // shutdown, leaves behind. ECONNREFUSED is the only proof it is dead.
+        fs_1.default.unlinkSync(socketPath);
+    }
+    return socketPath;
+}
+/** Connect once to see whether anything is listening on a socket file. */
+function probeSocket(socketPath) {
+    return new Promise((resolve) => {
+        const client = net_1.default.connect({ path: socketPath });
+        const timer = setTimeout(() => {
+            client.destroy();
+            resolve({ probe: 'unknown', probeError: 'no answer within 2s' });
+        }, 2000);
+        client.once('connect', () => {
+            clearTimeout(timer);
+            client.destroy();
+            resolve({ probe: 'listening' });
+        });
+        client.once('error', (err) => {
+            clearTimeout(timer);
+            resolve(err.code === 'ECONNREFUSED' ? { probe: 'refused' } : { probe: 'unknown', probeError: err.code || err.message });
+        });
     });
 }
 // Prints this instance's pipe auth token so it can be passed to --token /
@@ -1895,6 +2113,23 @@ async function cmdCrashReport(args) {
         osVersion: os_1.default.release(),
     }));
 }
+/** Pure: argv to the options `wmux perf` runs with, or the reason it is refused. */
+function perfOptions(flags, cwd, configDir) {
+    const rawRuns = flags.values['--runs'];
+    const runs = rawRuns === undefined ? 3 : Number(rawRuns);
+    if (!Number.isInteger(runs) || runs < 1 || runs > 20) {
+        return { error: `--runs must be a whole number from 1 to 20, got '${rawRuns}'.` };
+    }
+    return { runs, skip: flags.values['--skip'], cwd, configDir, run: !flags.bools.has('--no-run') };
+}
+function cmdPerf(args) {
+    const flags = flagsOrFail('perf', args.slice(1), { value: ['--runs', '--skip'], bool: ['--no-run', '--json'] });
+    const options = perfOptions(flags, process.cwd(), (0, hook_audit_1.claudeConfigDir)());
+    if ('error' in options)
+        fail('perf', exports.COMMAND_SPECS.perf, options.error);
+    const report = (0, hook_audit_1.buildReport)(options);
+    console.log(flags.bools.has('--json') ? JSON.stringify(report, null, 2) : (0, hook_audit_1.formatReport)(report));
+}
 // ─── Declared agent state (issue #128) ───────────────────────────────────────
 // The reporting side of the protocol. An agent running inside a wmux pane can
 // call these with no arguments beyond the state itself — WMUX_SURFACE_ID is
@@ -2109,9 +2344,12 @@ exports.COMMAND_SPECS = {
     bridge: {
         usage: [
             'wmux bridge [--port P] [--host H] [--wsl]   (expose this wmux\'s pipe over TCP, default 127.0.0.1:9787)',
+            'wmux bridge --unix <path>                   (expose it on a Unix socket instead; not combinable with the above)',
             '  --wsl   bind 0.0.0.0 so a container on this host can reach a bridge running in WSL2',
+            '  --unix  listen on a socket on the distro\'s own filesystem (mode 0600, absolute path, parent not group/world',
+            '          writable, not under /mnt/<drive>); bind-mount its directory into the container and set WMUX_PIPE',
         ].join('\n'),
-        value: ['--port', '--host'],
+        value: ['--port', '--host', '--unix'],
         bool: ['--wsl'],
     },
     token: { usage: 'wmux token   (print this instance\'s pipe auth token)' },
@@ -2154,6 +2392,19 @@ exports.COMMAND_SPECS = {
         usage: 'wmux clear-indicator [--workspace <id>]',
         value: ['--workspace'],
     },
+    'set-ssh-target': {
+        usage: 'wmux set-ssh-target [--workspace <id>] --argv-json <json-array> --path <abs-path> [--wsl-distro <name>]\n'
+            + '  Tells wmux the workspace\'s session runs on a remote host: the ssh command (a JSON array of\n'
+            + '  arguments, never a shell string) and the absolute checkout path there. For scripts and integrations;\n'
+            + '  not stored on disk. Defaults to this pane\'s workspace.\n'
+            + '  --wsl-distro <name>: run that ssh inside the named WSL distro (wsl.exe -d <name> --exec ssh), for\n'
+            + '  when the key and known_hosts the argv names live in WSL. Without it, the host\'s own ssh is used.',
+        value: ['--workspace', '--argv-json', '--path', '--wsl-distro'],
+    },
+    'clear-ssh-target': {
+        usage: 'wmux clear-ssh-target [--workspace <id>]',
+        value: ['--workspace'],
+    },
     'list-workspaces': { usage: 'wmux list-workspaces' },
     'current-workspace': { usage: 'wmux current-workspace [--surface <id>]', value: ['--surface'] },
     whoami: { usage: 'wmux whoami [--surface <id>]   (alias of current-workspace)', value: ['--surface'] },
@@ -2183,7 +2434,8 @@ exports.COMMAND_SPECS = {
     locales: { usage: 'wmux locales [list|reload|path]' },
     // Pane
     split: {
-        usage: 'wmux split [--down] [--type terminal|browser|markdown|prompts|git] [--color-scheme NAME]',
+        usage: 'wmux split [--down] [--type terminal|browser|markdown|prompts|git] [--color-scheme NAME]\n'
+            + '  Splits the first pane whose size is not locked; fails if every pane\'s size is locked.',
         value: ['--type', '--color-scheme'],
         bool: ['--down'],
     },
@@ -2204,7 +2456,8 @@ exports.COMMAND_SPECS = {
     layout: {
         usage: 'wmux layout grid --count <N> [--type T] [--anchor-surface <id>] [--anchor-pane <id>] [--workspace <id>]\n'
             + 'wmux layout agents --count <N> [--type T] [--coordinator-ratio R] [--anchor-surface <id>] [--anchor-pane <id>] [--workspace <id>]\n'
-            + '  layout grid fails on a workspace with a locked pane; use layout agents, which keeps the anchor\'s lock.',
+            + '  A pane locked against agents keeps its own cell in layout grid. A size-locked pane makes layout grid fail,\n'
+            + '  and layout agents fails when its anchor is size locked.',
         value: ['--count', '--type', '--coordinator-ratio', '--anchor-surface', '--anchor-pane', '--workspace'],
     },
     // Terminal interaction
@@ -2246,6 +2499,11 @@ exports.COMMAND_SPECS = {
             'wmux browser back | forward | reload',
             'wmux browser engine [web|agent]   # print, or switch, this surface\'s engine',
             `  [--surface <id>]   ${SURFACE_NOTE}`,
+            'wmux browser --panel <verb> …   # target the workspace side panel instead (Web engine only)',
+            '  Repeat --panel on each command. Outside a wmux pane, it targets the focused window\'s active workspace.',
+            '  Only open <http(s)-url> reveals a closed panel. A docked panel stays docked.',
+            '  With no caller or selector, existing shared routing may use the last attached browser, including a panel.',
+            '  For type, fill and eval put --panel before the verb to keep --panel and --surface literal in the payload.',
         ].join('\n'),
         passthrough: true,
     },
@@ -2291,6 +2549,19 @@ exports.COMMAND_SPECS = {
             + '  process-lifecycle log. Safe to paste into an issue — it contains no memory.\n'
             + '  Needs no running wmux, which is the point: you run it after wmux died.',
         value: ['--events', '--log-lines'],
+    },
+    perf: {
+        usage: 'wmux perf [--runs N] [--skip <text>] [--no-run] [--json]\n'
+            + '  Time every Claude Code hook that blocks a tool call, and say which ones are slow.\n'
+            + '  Each PreToolUse/PostToolUse hook is RUN with a probe event (session id\n'
+            + '  wmux-perf-probe, a file that does not exist). Hooks on other events are\n'
+            + '  counted and never run. Nothing is changed: the report says what to edit.\n'
+            + '  --runs N       runs per hook, median reported (1-20, default 3)\n'
+            + '  --skip <text>  do not run hooks whose command contains <text>\n'
+            + '  --no-run       list the hooks without running any\n'
+            + '  Needs no running wmux.',
+        value: ['--runs', '--skip'],
+        bool: ['--no-run', '--json'],
     },
     diff: { usage: 'wmux diff [--file <path>]', value: ['--file'] },
     hook: {
@@ -2347,6 +2618,16 @@ exports.COMMAND_SPECS = {
         usage: 'wmux agent-state [--surface <id>]   (no --surface → every pane, the blocked list, and every identified agent)',
         value: ['--surface'],
     },
+    lock: {
+        usage: [
+            'wmux lock            (lock wmux now; needs a password set in Settings > General)',
+            'wmux lock --status   (print { configured, locked })',
+            '',
+            '  While wmux is locked the pipe refuses every other command.',
+            '  There is no unlock command: the password is typed in the wmux window.',
+        ].join('\n'),
+        bool: ['--status'],
+    },
     detect: {
         usage: [
             'wmux detect explain [--surface <id>]              (why this pane reads the way it does)',
@@ -2356,6 +2637,10 @@ exports.COMMAND_SPECS = {
         value: ['--surface', '--file', '--agent'],
     },
 };
+/** `wmux lock [--status]` as the pipe method it asks for (#473). */
+function lockMethod(args) {
+    return args.includes('--status') ? 'app.lock_state' : 'app.lock';
+}
 /**
  * Reject flags the command does not declare, instead of running with defaults.
  *
@@ -2417,6 +2702,7 @@ const COMMANDS = {
     // System
     ping: async () => console.log(await sendV1('ping')),
     identify: async () => print(await sendV2('system.identify')),
+    lock: async (args) => print(await sendV2(lockMethod(args))),
     capabilities: async () => print(await sendV2('system.capabilities')),
     'list-windows': async () => print(await sendV2('window.list')),
     'focus-window': async (args) => print(await sendV2('window.focus', { id: args[1] })),
@@ -2453,6 +2739,16 @@ const COMMANDS = {
     'clear-indicator': async (args) => {
         const workspaceId = flagsOrFail('clear-indicator', args.slice(1), { value: ['--workspace'] }).values['--workspace'];
         print(await sendV2('workspace.set_indicator', { text: '', ...(workspaceId ? { workspaceId } : {}) }));
+    },
+    'set-ssh-target': async (args) => {
+        const built = sshTargetParams(args.slice(1));
+        if ('error' in built)
+            fail('set-ssh-target', exports.COMMAND_SPECS['set-ssh-target'], built.error);
+        print(await sendV2('workspace.set_ssh_target', built.params));
+    },
+    'clear-ssh-target': async (args) => {
+        const workspaceId = flagsOrFail('clear-ssh-target', args.slice(1), { value: ['--workspace'] }).values['--workspace'];
+        print(await sendV2('workspace.set_ssh_target', { argv: [], ...(workspaceId ? { workspaceId } : {}) }));
     },
     'list-workspaces': async () => print(await sendV2('workspace.list')),
     'current-workspace': cmdCurrentWorkspace,
@@ -2559,6 +2855,7 @@ const COMMANDS = {
     log: async (args) => print(await sendV2('sidebar.log', { level: args[1], message: args.slice(2).join(' ') })),
     'sidebar-state': async () => print(await sendV2('sidebar.get_state')),
     'crash-report': cmdCrashReport,
+    perf: cmdPerf,
     diff: async (args) => {
         const file = args.find((a, i) => args[i - 1] === '--file') || '';
         print(await sendV2('diff.refresh', { file }));
@@ -2621,9 +2918,11 @@ System:     ping, identify, capabilities, list-windows, focus-window <id>, new-w
 Links:      open <url>   (open it in the wmux browser panel, per Settings → Browser → Links)
 Workspace:  new-workspace, close-workspace, select-workspace, rename-workspace, list-workspaces
             set-indicator --text T [--color C] [--workspace id] | clear-indicator [--workspace id]
+            set-ssh-target --argv-json J --path P [--wsl-distro name] [--workspace id] | clear-ssh-target [--workspace id]
             current-workspace | whoami [--surface <id>]   (the workspace THIS pane is in)
 Remote:     ssh [ssh options] <user@host> [--title T]   (remote terminal in a new workspace)
             bridge [--port P] [--host H] [--wsl]   (expose this wmux's pipe over TCP, default 127.0.0.1:9787)
+            bridge --unix <path>           (expose it on a Unix socket instead of a port)
             token                          (print this instance's auth token, for --token)
             remote status [--json]         (the phone Remote Console: on/off, where, devices)
 Global:     --remote host[:port] --token <T>   (drive a REMOTE wmux through an SSH tunnel;
@@ -2642,6 +2941,7 @@ Terminal:   send <text>, send-key <key>, read-screen [--lines N] [--surface <id>
 Browser:    browser open|snapshot|click|type|fill|screenshot|get-text|eval|wait|back|forward|reload
             browser engine [web|agent]   (print, or switch, which engine drives this browser surface)
             browser <verb> [--surface <id>]   # which pane's browser to drive
+            browser --panel <verb> …   # drive the workspace's Web side panel
 Agent:      agent spawn [--cmd C] [--label L] [--cwd D] [--pane P] [--replace-tab] | spawn-batch|status|list|kill
 Markdown:   markdown <file>   (open a file in a new markdown view)
             markdown set <id> --content <text> | --file <path>
@@ -2653,6 +2953,10 @@ OpenCode:   opencode-tui [--remove]   # the CLI-side half, for remote/shared Ope
 Crash:      crash-report [--events N] [--log-lines N]
             (Event Log fingerprint + wmux's own log. No memory, so no secrets —
              paste this instead of a crash dump. See docs/crash-reports.md.)
+Lock:       lock [--status]   # lock wmux now (password set in Settings > General)
+Perf:       perf [--runs N] [--skip <text>] [--no-run] [--json]
+            (times the Claude Code hooks that block every tool call, and names
+             the slow ones. Runs them with a probe event; changes nothing.)
 Agent state: report-agent --blocked [reason] [--choices <json>] | --unblocked
             report-agent --run-start | --run-end
             answer-agent --surface <id> --choice <id>   # reply without leaving your pane

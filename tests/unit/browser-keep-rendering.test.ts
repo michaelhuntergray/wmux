@@ -232,7 +232,7 @@ describe('every parent that hides a browser pane says so', () => {
   it('a split-tree pane gets the same visibility its layer uses', () => {
     const pane = read('renderer/components/SplitPane/PaneWrapper.tsx');
     expect(pane).toMatch(/visibility: isVisible \? 'visible' : 'hidden'/);
-    expect(pane).toMatch(/<BrowserPane[\s\S]*?visible=\{isVisible\}/);
+    expect(pane).toMatch(/<(?:Hibernating)?BrowserPane[\s\S]*?visible=\{isVisible\}/);
   });
 
   it('the browser panel hides inactive workspaces with visibility, never display:none', () => {
@@ -243,6 +243,9 @@ describe('every parent that hides a browser pane says so', () => {
     expect(panel).not.toMatch(/display:/);
     expect(panel).toMatch(/visibility: ws\.id === activeWorkspaceId \? 'visible' : 'hidden'/);
     expect(panel).toMatch(/visible=\{ws\.id === activeWorkspaceId\}/);
+    expect(app).toContain('openBrowserWorkspaces = workspaces.filter((ws) => ws.browserOpen && !ws.browserPanelDocked)');
+    expect(app).toContain('openBrowserWorkspaces.map((ws)');
+    expect(app).toContain("position: sideBrowserVisible ? 'relative' : 'absolute'");
   });
 
   it('the webview takes its hiding from webviewHiding, not a hand-written style', () => {

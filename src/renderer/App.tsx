@@ -8,6 +8,7 @@ import { fireNotification } from './utils/notifications';
 import { getStoredWorkspaceLabel, useWorkspaceLabels } from './components/SplitPane/use-osc-title';
 import { PaneId, SurfaceId, SurfaceRef, WorkspaceId, WorkspaceInfo, SplitNode, type SessionSaveRequest } from '../shared/types';
 import { cwdReportPatch } from '../shared/paths';
+import { uiColorVars } from '../shared/ui-colors';
 import { classifyClaudeNotification } from '../shared/claude-notification';
 import SplitContainer from './components/SplitPane/SplitContainer';
 import { TerminalHost } from './components/Terminal/KeptAliveTerminal';
@@ -26,6 +27,7 @@ import type { DictationResult } from '../shared/dictation';
 import { useKeyboardShortcuts, matchesBinding } from './hooks/useKeyboardShortcuts';
 import SettingsWindow, { type SettingsTab } from './components/Settings/SettingsWindow';
 import CommandPalette from './components/CommandPalette/CommandPalette';
+import { lockAppNow, OPEN_SETTINGS_EVENT } from './utils/app-lock';
 import AgentNavigator from './components/AgentNavigator/AgentNavigator';
 import HubView from './components/Hub/hub-view';
 import { focusAgentTarget } from './store/focus-agent';
@@ -37,10 +39,11 @@ import ConfirmCloseDialog from './components/ConfirmCloseDialog';
 import ConfirmWorktreeCloseDialog from './components/ConfirmWorktreeCloseDialog';
 import SaveLayoutDialog from './components/SaveLayoutDialog';
 import ConfirmCloseSurfaceDialog from './components/ConfirmCloseSurfaceDialog';
-import BrowserPane from './components/Browser/BrowserPane';
-import { rememberedPanelUrl, shouldRememberPanelUrl } from './utils/browser-start-page';
+import HibernatingBrowserPane from './components/Browser/HibernatingBrowserPane';
+import { BROWSER_BLANK_PAGE, rememberedPanelUrl, shouldRememberPanelUrl } from './utils/browser-start-page';
 import { activeHistoryUrl } from '../shared/browser-history';
 import { inactivePaneDimAlpha } from '../shared/inactive-pane-dim';
+import { focusedPaneBorderPct } from '../shared/focused-pane-border';
 import { ExplorerPanel } from './components/Explorer/ExplorerPanel';
 import Tutorial from './components/Tutorial/Tutorial';
 import SplitPreviewOverlay from './components/SplitPane/SplitPreviewOverlay';
@@ -53,6 +56,7 @@ import { setKeyRemaps } from './key-remaps';
 import { useUiTheme } from './hooks/useUiTheme';
 import { useUiMode } from './hooks/useUiMode';
 import { useWindowTransparency } from './hooks/useWindowTransparency';
+import { useWorkspaceWarm } from './hooks/useWorkspaceWarm';
 import { usePaneFill } from './hooks/usePaneFill';
 import { customBgLayerAlpha, hasCustomBackground } from './store/backdrop';
 import type {
@@ -533,6 +537,9 @@ export function tryReplaceTabSpawn(event: any, ws: WorkspaceInfo, setAgentMeta: 
   return true;
 }
 
+// CSS vars the last `[appearance.colors]` load set on <html>, so a reload can clear dropped keys.
+let appliedUiColorVars: string[] = [];
+
 export default function App() {
   const [paneZooms, setPaneZooms] = useState<Record<string, number>>({});
   // Per-pane zoom, like Windows Terminal's per-pane font size (#420): Ctrl+wheel
@@ -598,6 +605,7 @@ export default function App() {
   useUiMode();
   useWindowTransparency();
   usePaneFill();
+  useWorkspaceWarm(activeWorkspaceId);
   const t = useT();
 
   const [focusedPaneId, setFocusedPaneId] = useState<PaneId | null>(null);
@@ -610,6 +618,7 @@ export default function App() {
       if (paneId) adjustPaneZoom(paneId, deltaY);
     },
     (deltaY) => window.wmux?.system?.zoom?.(deltaY),
+    () => useStore.getState().terminalPrefs.wheelZoom !== false,
   ), [adjustPaneZoom, focusedPaneId]);
   const [zoomedPaneId, setZoomedPaneId] = useState<PaneId | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -620,6 +629,12 @@ export default function App() {
     setSettingsTab(tab);
     setSettingsOpen(true);
   }, []);
+  // "Lock now" with no password set opens the place where one is set (#473).
+  useEffect(() => {
+    const onOpen = (e: Event) => openSettings((e as CustomEvent<{ tab?: SettingsTab }>).detail?.tab);
+    document.addEventListener(OPEN_SETTINGS_EVENT, onOpen);
+    return () => document.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
+  }, [openSettings]);
   const setSettingsOpenFromShortcut = useCallback((open: boolean) => {
     if (open) openSettings();
     else setSettingsOpen(false);
@@ -660,6 +675,15 @@ export default function App() {
   useEffect(() => {
     document.documentElement.style.setProperty('--wmux-inactive-pane-dim', String(inactivePaneDimAlpha(inactivePaneDim)));
   }, [inactivePaneDim]);
+  // The focused pane's border strength (#471), published the same way. The
+  // class is for the transparent window, whose ring is an opaque mix: at 0 it
+  // must be the translucent gutter an unfocused pane has, not that mix.
+  const focusedPaneBorder = useStore((s) => s.appearancePrefs.focusedPaneBorder);
+  useEffect(() => {
+    const pct = focusedPaneBorderPct(focusedPaneBorder);
+    document.documentElement.style.setProperty('--wmux-focus-ring', `${pct}%`);
+    document.documentElement.classList.toggle('wmux-no-focus-ring', pct === 0);
+  }, [focusedPaneBorder]);
   // Screen detection for agents that report no state of their own. One loop for
   // the whole window; it skips every surface whose agent IS reporting.
   useAgentDetection(useStore((s) => s.workspacePrefs.detectAgentScreens));
@@ -722,8 +746,6 @@ export default function App() {
   // this layer but --ui-bg-1, and fading toward the app's own chrome colour is
   // not a look anyone asked for.
   const customBgOpacity = customBgLayerAlpha(appearancePrefs, transparencyPending);
-  // Browser panel auto-opens on startup unless disabled in Settings (issue #22).
-  const [browserOpen, setBrowserOpen] = useState(() => useStore.getState().browserPrefs.openOnStartup);
   // Subscribed rather than read once: the start page (#212) can change under a
   // `wmux reload-config`, and a panel already mounted for a workspace that has
   // been nowhere should pick it up.
@@ -910,6 +932,15 @@ export default function App() {
       // `!== undefined`, not truthiness: 0 is the value that turns dimming off.
       const inactivePaneDim = result?.appearance?.inactivePaneDim;
       if (inactivePaneDim !== undefined) state.setAppearancePrefs({ inactivePaneDim });
+      const focusedPaneBorder = result?.appearance?.focusedPaneBorder;
+      if (focusedPaneBorder !== undefined) state.setAppearancePrefs({ focusedPaneBorder });
+      // `[appearance.colors]`: inline vars on <html> beat the theme blocks. Clear what an
+      // earlier load set first so deleting a key + `wmux reload-config` restores the stock color.
+      const rootStyle = document.documentElement.style;
+      for (const k of appliedUiColorVars) rootStyle.removeProperty(k);
+      const uiVars = uiColorVars(result?.appearance?.colors ?? {});
+      appliedUiColorVars = Object.keys(uiVars);
+      for (const [k, v] of Object.entries(uiVars)) rootStyle.setProperty(k, v);
       // `[sidebar] wrap-titles` (issue #342); false is a real value, so no truthiness test.
       const wrapTitles = result?.sidebar?.wrapTitles;
       if (typeof wrapTitles === 'boolean') state.setSidebarPrefs({ wrapTitles });
@@ -1289,6 +1320,7 @@ export default function App() {
             browserUrl: ws.browserUrl,
             browserHistory: ws.browserHistory,
             browserWidth: ws.browserWidth,
+            browserOpen: ws.browserOpen,
             browserPanelDocked: ws.browserPanelDocked,
             explorerOpen: ws.explorerOpen,
             explorerDismissed: ws.explorerDismissed,
@@ -1323,12 +1355,15 @@ export default function App() {
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
   const dictationLeaf = activeWorkspace && focusedPaneId ? findLeaf(activeWorkspace.splitTree, focusedPaneId) : undefined;
   const dictationSurface = dictationLeaf?.surfaces[dictationLeaf.activeSurfaceIndex];
-  const sideBrowserVisible = browserOpen && !activeWorkspace?.browserPanelDocked;
+  const sideBrowserVisible = !!activeWorkspace?.browserOpen && !activeWorkspace.browserPanelDocked;
+  const openBrowserWorkspaces = workspaces.filter((ws) => ws.browserOpen && !ws.browserPanelDocked);
   const toggleSideBrowser = () => {
-    if (activeWorkspace?.browserPanelDocked) {
-      updateWorkspaceMetadata(activeWorkspace.id, { browserPanelDocked: false });
-      setBrowserOpen(true);
-    } else setBrowserOpen((open) => !open);
+    if (!activeWorkspace) return;
+    updateWorkspaceMetadata(activeWorkspace.id, {
+      browserOpen: !sideBrowserVisible,
+      browserPanelStartBlank: false,
+      browserPanelDocked: false,
+    });
   };
   // The titlebar Git button's lit state: derived from the tree, so a Git tab
   // closed with its own × turns the button off as well.
@@ -1502,6 +1537,7 @@ export default function App() {
         browserUrl: ws.browserUrl || '',
         browserHistory: ws.browserHistory,
         browserWidth: ws.browserWidth,
+        browserOpen: ws.browserOpen,
         browserPanelDocked: ws.browserPanelDocked,
         explorerOpen: ws.explorerOpen,
         explorerDismissed: ws.explorerDismissed,
@@ -1577,6 +1613,8 @@ export default function App() {
       handleToggleExplorer();
     } else if (action === 'toggleDictation') {
       document.dispatchEvent(new CustomEvent('wmux:dictation-toggle'));
+    } else if (action === 'lockApp') {
+      void lockAppNow();
     } else if (action === 'openGitPanel') {
       if (activeWorkspaceId) openGitView(useStore.getState(), activeWorkspaceId, focusedPaneId);
     } else {
@@ -1820,8 +1858,11 @@ export default function App() {
     const surface: SurfaceRef = { id: `surf-${uuid()}`, type: 'browser',
       url: rememberedPanelUrl(ws.browserUrl) || st.browserPrefs.defaultUrl || undefined,
       browserHistory: ws.browserHistory };
-    st.updateWorkspaceMetadata(ws.id, { splitTree: dockPanelInWorkspace(ws.splitTree, surface, paneId), browserPanelDocked: true });
-    setBrowserOpen(false);
+    st.updateWorkspaceMetadata(ws.id, {
+      splitTree: dockPanelInWorkspace(ws.splitTree, surface, paneId),
+      browserPanelDocked: true,
+      browserOpen: false,
+    });
     setZoomedPaneId(null);
     setFocusedPaneId(paneId);
   };
@@ -1834,6 +1875,7 @@ export default function App() {
           initialTab={settingsTab}
           onClose={() => setSettingsOpen(false)}
           onOpenTutorial={() => { setSettingsOpen(false); setTutorialOpen(true); }}
+          inventorySurfaceId={dictationSurface?.id ?? null}
         />
       )}
       <Titlebar
@@ -1860,7 +1902,7 @@ export default function App() {
         onToggleGit={handleToggleGit}
       />
 
-      <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+      <div style={{ flex: 1, display: 'flex', overflow: 'hidden', position: 'relative' }}>
         {sidebarVisible ? (
           <Sidebar
             dockedPanel={explorerOpen && explorerInSidebar ? explorerPanel : undefined}
@@ -1938,6 +1980,7 @@ export default function App() {
             <div
               key={ws.id}
               data-workspace-id={ws.id}
+              data-hidden-layer={ws.id === activeWorkspaceId ? undefined : ''}
               style={{
                 position: 'absolute',
                 inset: 0,
@@ -2037,13 +2080,14 @@ export default function App() {
           </>
         )}
 
-        {/* Right: browser panel */}
-        {sideBrowserVisible && (
+        {/* Keep other workspaces' open browsers mounted when this one's is closed. */}
+        {openBrowserWorkspaces.length > 0 && (
           <>
             <div
               className="browser-resize-handle"
               style={{
-                width: PANEL_HANDLE_WIDTH,
+                width: sideBrowserVisible ? PANEL_HANDLE_WIDTH : 0,
+                visibility: sideBrowserVisible ? 'visible' : 'hidden',
                 cursor: 'col-resize',
                 flexShrink: 0,
                 position: 'relative',
@@ -2090,7 +2134,11 @@ export default function App() {
                 transform: 'translateX(-50%)',
               }} />
             </div>
-            <div style={{ width: displayBrowserWidth, flexShrink: 0, overflow: 'hidden', position: 'relative' }}>
+            <div style={{
+              width: displayBrowserWidth, flexShrink: 0, overflow: 'hidden',
+              position: sideBrowserVisible ? 'relative' : 'absolute', right: 0, top: 0, bottom: 0,
+              visibility: sideBrowserVisible ? 'visible' : 'hidden',
+            }}>
               {isResizingBrowser && (
                 <div style={{
                   position: 'absolute', inset: 0, zIndex: 10,
@@ -2099,7 +2147,9 @@ export default function App() {
               )}
               {/* Browser close button */}
               <button
-                onClick={() => setBrowserOpen(false)}
+                onClick={() => {
+                  if (activeWorkspaceId) updateWorkspaceMetadata(activeWorkspaceId, { browserOpen: false });
+                }}
                 style={{
                   position: 'absolute', top: 6, right: 8, zIndex: 20,
                   background: 'rgba(0,0,0,0.5)', border: 'none', color: '#999',
@@ -2110,12 +2160,12 @@ export default function App() {
                 onMouseLeave={(e) => { (e.target as HTMLElement).style.color = '#999'; (e.target as HTMLElement).style.background = 'rgba(0,0,0,0.5)'; }}
                 title={t('app.closeBrowserPanel', 'Close browser panel')}
               >×</button>
-              {/* Per-workspace browser — all stay mounted, only active visible.
+              {/* Keep open panels mounted across switches, with only the active one visible.
                   Hidden with `visibility`, not `display: none`, like a
                   workspace's own panes: a webview under `display: none` cannot
                   be kept painting, so an agent driving another workspace's
                   panel could not take a screenshot. */}
-              {workspaces.map((ws) => (
+              {openBrowserWorkspaces.map((ws) => (
                 <div
                   key={`browser-${ws.id}`}
                   style={{
@@ -2124,7 +2174,8 @@ export default function App() {
                     visibility: ws.id === activeWorkspaceId ? 'visible' : 'hidden',
                   }}
                 >
-                  <BrowserPane
+                  <HibernatingBrowserPane
+                    hibernateAfterMinutes={browserPrefs.hibernateHiddenAfterMinutes}
                     onMoveToWorkspace={() => dockBrowser(ws.id)}
                     surfaceId={`browser-${ws.id}`}
                     visible={ws.id === activeWorkspaceId}
@@ -2142,12 +2193,12 @@ export default function App() {
                     // `onUrlChange` firing for the initial load, which is how
                     // the panel ended up reopening github.com/amirlehmam/wmux
                     // (and, one click later, its issue tracker) on every launch.
-                    initialUrl={rememberedPanelUrl(ws.browserUrl) || browserPrefs.defaultUrl || undefined}
+                    initialUrl={ws.browserPanelStartBlank ? BROWSER_BLANK_PAGE : rememberedPanelUrl(ws.browserUrl) || browserPrefs.defaultUrl || undefined}
                     // Guarded the way the split-tree pane already guards it: a
                     // blank surface and the vendor page are not places the user
                     // navigated to, so neither is remembered as one.
                     onUrlChange={(url) => {
-                      if (shouldRememberPanelUrl(url)) updateWorkspaceMetadata(ws.id, { browserUrl: url });
+                      if (shouldRememberPanelUrl(url)) updateWorkspaceMetadata(ws.id, { browserUrl: url, browserPanelStartBlank: false });
                     }}
                     // Back/Forward across a restart (#315). BrowserPane uses it
                     // only when its active page is the initialUrl above, so the

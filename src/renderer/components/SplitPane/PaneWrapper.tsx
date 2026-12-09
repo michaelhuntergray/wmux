@@ -2,9 +2,9 @@ import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { PaneId, SplitNode, SurfaceId, WorkspaceId, QuickLaunchProfile, ShellInfo, engineOf } from '../../../shared/types';
 import { workspaceFallbackCwd } from '../../../shared/paths';
 import { activeTerminalShell, findLeaf, splitNode } from '../../store/split-utils';
-import { isPaneLocked } from '../../store/pane-lock';
+import { isPaneLocked, isPaneSizeLocked } from '../../store/pane-lock';
 import KeptAliveTerminal from '../Terminal/KeptAliveTerminal';
-import BrowserPane from '../Browser/BrowserPane';
+import HibernatingBrowserPane from '../Browser/HibernatingBrowserPane';
 import { ExplorerPanel } from '../Explorer/ExplorerPanel';
 import MarkdownPane from '../Markdown/MarkdownPane';
 import DiffPane from '../Diff/DiffPane';
@@ -81,6 +81,7 @@ export default function PaneWrapper({
   const splitAndMoveSurface = useStore((s) => s.splitAndMoveSurface);
   const reorderSurface = useStore((s) => s.reorderSurface);
   const setPaneLocked = useStore((s) => s.setPaneLocked);
+  const setPaneSizeLocked = useStore((s) => s.setPaneSizeLocked);
   const shortcuts = useStore((s) => s.shortcuts);
   const workspace = useStore((s) => s.workspaces.find(w => w.id === workspaceId));
   const globalProfiles = useStore((s) => s.quickLaunchProfiles);
@@ -259,6 +260,7 @@ export default function PaneWrapper({
         <div
           key={surface.id}
           className="pane-wrapper__surface-layer"
+          data-hidden-layer={isVisible ? undefined : ''}
           style={{
             // Must use isVisible (not isActive) — explicit `visibility: visible`
             // on a child overrides a hidden ancestor (CSS spec), so inactive
@@ -297,7 +299,8 @@ export default function PaneWrapper({
             />
           )}
           {surface.type === 'browser' && (
-            <BrowserPane
+            <HibernatingBrowserPane
+              hibernateAfterMinutes={browserPrefs.hibernateHiddenAfterMinutes}
               surfaceId={surface.id}
               workspaceId={workspaceId}
               // The layer above hides it; BrowserPane needs to know so a pane
@@ -511,6 +514,12 @@ export default function PaneWrapper({
     setPaneLocked(workspaceId, paneId, !locked);
   };
 
+  const sizeLocked = workspace ? isPaneSizeLocked(workspace.splitTree, paneId) : false;
+
+  const handleToggleSizeLock = () => {
+    setPaneSizeLocked(workspaceId, paneId, !sizeLocked);
+  };
+
   const handleDropSurface = (sourcePaneId: PaneId, surfaceId: SurfaceId, targetPaneId: PaneId) => {
     // Checked before onSurfaceDragCommit, which would clear zoom for a move that never happens.
     if (!activeWorkspaceId || targetPaneId !== paneId || sourcePaneId === targetPaneId || locked) {
@@ -635,6 +644,7 @@ export default function PaneWrapper({
         sourcePaneId,
         targetPaneId: paneId,
         sourceSurfaceCount: sourceLeaf.surfaces.length,
+        targetSizeLocked: sizeLocked,
       });
 
       if (decision.action === 'cancel') {
@@ -695,7 +705,10 @@ export default function PaneWrapper({
     e.preventDefault();
     e.stopPropagation();
 
-    if (target === 'center' && locked && surfaceDrag?.sourcePaneId !== paneId) {
+    const refused = target === 'center'
+      ? locked && surfaceDrag?.sourcePaneId !== paneId
+      : sizeLocked; // an edge zone splits this pane (#481)
+    if (refused) {
       e.dataTransfer.dropEffect = 'none';
       // Still reported: buildSurfaceDragPreview turns it into null, which wipes a
       // split preview left by an edge zone of this same pane.
@@ -765,6 +778,8 @@ export default function PaneWrapper({
         isFocused={isFocused}
         locked={locked}
         onToggleLock={handleToggleLock}
+        sizeLocked={sizeLocked}
+        onToggleSizeLock={handleToggleSizeLock}
       />
       <div className="pane-wrapper__content">
         {renderAllSurfaces()}
