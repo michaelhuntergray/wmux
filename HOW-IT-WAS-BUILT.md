@@ -16,6 +16,10 @@ Upstream forced `wsl.exe` for POSIX cwds and fell back to `C:\` when spawning. B
 The user asked for the newest upstream and for every later release to be ported. Claude merged upstream v2.64.3 (two conflicts: an import list in `pipe-bridge.ts`, two test blocks in `agent-instructions.test.ts`; both sides kept), rebuilt node-pty, built the AppImage and installed it over the old one, keeping a backup. The steps are now `tools/wmux/linux/update-wmux.sh` in the harness repo. Rejected: rebasing (rewrites pushed history).
 **Status:** verified for the build and the unit suite (no new failing test file against the pre-merge base; the one new failure was node-pty not yet rebuilt). Assumed for runtime: the new AppImage has not been started yet, because the running instance hosts live panes. It is settled by `wmux ping` after the next restart.
 
+## 6. Merge upstream v2.72.0
+The user asked for v2.72.0. Claude merged the tag with `update-wmux.sh`. One conflict: two adjacent imports in `src/main/index.ts` (`ensureAppImageCliLink`, `trackGuestContextMenu`); both kept. The test gate flagged `ssh-poll-session.test.ts` (15 s timeout under full-suite load); it passes alone, so the gate now re-runs newly failing files alone and ignores load-only flakes.
+**Status:** verified for the build and the isolated test (3 pass). Assumed for runtime: the AppImage has not been launched; restart wmux and run `wmux ping`.
+
 ## Open questions
 - 21 tests (markdown-image, pi-resume, terminal-file-link) fail on Linux, on pristine upstream too. Cause not investigated.
 - The `Windows` user-agent check assumes the renderer's user agent reports the host OS. Not tested on Windows.
